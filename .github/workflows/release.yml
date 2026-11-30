@@ -1,0 +1,221 @@
+# Release workflow (Go SDK). Generated from a shared template: only the env block below differs
+# between repositories. A Go module is released by its git tag, so there is nothing to upload:
+# this workflow verifies the tag, creates the GitHub Release and waits until the Go module proxy
+# serves the new version.
+name: release
+
+on:
+  push:
+    tags: [ 'v[0-9]*' ]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to recover (select the same tag as workflow ref), for example v1.0.1'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG_PREFIX: 'v'
+  CHANGELOG_FILE: 'Changelog'
+  GO_VERSION_FILE: 'base/version.go'
+  GO_VERSION_STYLE: 'const' # const | logfile
+
+jobs:
+  verify:
+    if: github.repository == 'volcengine/volc-sdk-golang'
+    name: verify tag, version and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      version: ${{ steps.v.outputs.version }}
+      sha: ${{ steps.v.outputs.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Pin the tag commit
+        id: v
+        shell: bash
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          if ! [[ "$TAG" =~ ^${TAG_PREFIX}(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Expected a tag of the form ${TAG_PREFIX}X.Y.Z"
+            exit 1
+          fi
+          sha="$(git rev-parse --verify "refs/tags/$TAG^{commit}")"
+          # Recovery, like a tag-push run, must start from the existing tag itself.
+          [[ "$GITHUB_REF" == "refs/tags/$TAG" && "$sha" == "$EVENT_SHA" ]]
+          git checkout --detach "$sha"
+          printf 'tag=%s\nversion=%s\nsha=%s\n' "$TAG" "${TAG#"$TAG_PREFIX"}" "$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Code version must equal the tag
+        shell: bash
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          case "$GO_VERSION_STYLE" in
+            const)   code="$(sed -nE 's/\r$//; s/^const SDKVersion = "v?([0-9][0-9.]*)"$/\1/p' "$GO_VERSION_FILE" | head -n 1)" ;;
+            logfile) code="$(grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+' "$GO_VERSION_FILE" | tail -n 1 | sed -E 's/^v?([0-9][0-9.]*).*/\1/')" ;;
+            *) echo "::error::unknown GO_VERSION_STYLE"; exit 1 ;;
+          esac
+          if [ "$code" != "$VERSION" ]; then
+            echo "::error::$GO_VERSION_FILE says '$code' but the tag says '$VERSION'"; exit 1
+          fi
+
+      - name: Go module path must match this repository
+        shell: bash
+        run: |
+          mod="$(sed -nE 's/\r$//; s/^module[[:space:]]+(.+)$/\1/p' go.mod | head -n 1)"
+          want="github.com/${GITHUB_REPOSITORY}"
+          if [ "${mod,,}" != "${want,,}" ]; then
+            echo "::error::go.mod module '$mod' does not match '$want'; consumers could not 'go get' this tag"; exit 1
+          fi
+
+      - name: Changelog has an entry for this version
+        if: env.CHANGELOG_FILE != ''
+        shell: bash
+        env:
+          TAG: ${{ steps.v.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          lines = Path(os.environ["CHANGELOG_FILE"]).read_text(encoding="utf-8").splitlines()
+          heading = re.compile(r"\d{4}-\d{2}-\d{2} Bumped to version " + re.escape(tag))
+          if not any(heading.fullmatch(line) for line in lines):
+              raise SystemExit("::error::Changelog is missing the exact release version")
+          PY
+
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: '1.25.5'
+          cache: false
+
+      - name: Build the SDK
+        run: go build ./base/... ./service/...
+
+  github-release:
+    name: create GitHub Release
+    needs: verify
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.repository == 'volcengine/volc-sdk-golang'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+
+      - name: Extract release notes
+        shell: bash
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          changelog = os.environ["CHANGELOG_FILE"]
+          notes = []
+          collecting = False
+          heading = re.compile(r"\d{4}-\d{2}-\d{2} Bumped to version (v[0-9]+\.[0-9]+\.[0-9]+)")
+          if changelog:
+              for line in Path(changelog).read_text(encoding="utf-8").splitlines():
+                  match = heading.fullmatch(line)
+                  if match:
+                      if collecting:
+                          break
+                      collecting = match[1] == tag
+                  elif collecting:
+                      notes.append(line)
+          # A blank line directly below a historical heading is not the end of the entry.
+          output = "\n".join(notes).strip() or tag
+          (Path(os.environ["RUNNER_TEMP"]) / "release-notes.md").write_text(output + "\n", encoding="utf-8")
+          PY
+
+      - name: Create the GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          RELEASE_SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          remote_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object | select(.type == "commit") | .sha')"
+          if [[ "$remote_sha" != "$RELEASE_SHA" ]]; then
+            echo "::error::GitHub tag does not point to the verified commit"
+            exit 1
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md" --verify-tag
+          fi
+          release="$(gh release view "$TAG" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease')"
+          [[ "$release" == false ]]
+
+  verify-registry:
+    name: wait until the Go module proxy serves this version
+    needs: [ verify, github-release ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - name: Poll proxy.golang.org
+        shell: bash
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          RELEASE_SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          mod="github.com/${GITHUB_REPOSITORY}"
+          path="$(printf '%s' "$mod" | sed -E 's/([A-Z])/!\L\1/g')" # proxy path escaping for upper case
+          url="https://proxy.golang.org/${path}/@v/${TAG}"
+          for i in $(seq 1 30); do
+            if info="$(curl -fsSL -m 30 "$url.info")"; then
+              if printf '%s' "$info" | python3 -c '
+          import json, os, sys
+          try:
+              info = json.load(sys.stdin)
+              if not isinstance(info, dict) or not isinstance(info.get("Version"), str):
+                  raise ValueError("Invalid module metadata")
+              origin = info.get("Origin") or {}
+              if not isinstance(origin, dict):
+                  raise ValueError("Invalid module origin")
+          except (ValueError, TypeError):
+              print("Go proxy returned incomplete metadata; will retry", file=sys.stderr)
+              sys.exit(2)
+          if info.get("Version") != os.environ["TAG"]:
+              raise SystemExit("::error::Go proxy returned a different module version")
+          if origin.get("Hash") and origin["Hash"] != os.environ["RELEASE_SHA"]:
+              raise SystemExit("::error::Go proxy returned a different origin commit")
+          '; then
+                # GET follows the standard proxy protocol and fetches metadata.
+                # HEAD is sufficient for the large zip availability check.
+                if curl -fsSL -m 30 "$url.mod" >/dev/null &&
+                   curl -fsSIL -m 30 "$url.zip" >/dev/null; then
+                  echo "module metadata and archive are available: $mod@$TAG"; exit 0
+                fi
+              else
+                status=$?
+                if [ "$status" -ne 2 ]; then exit "$status"; fi
+              fi
+            fi
+            echo "not yet available ($i/30), retrying in 30s"; sleep 30
+          done
+          echo "::error::$mod@$TAG is not served by proxy.golang.org after 15 minutes"; exit 1
