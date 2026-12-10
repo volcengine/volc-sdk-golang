@@ -5233,6 +5233,7 @@ type CreateTransmissionTaskBody struct {
 	ChargeDetail           *CreateTransmissionTaskBodyChargeDetail     `json:"ChargeDetail,omitempty"`
 	CreateBackwardSyncTask *bool                                       `json:"CreateBackwardSyncTask,omitempty"`
 	DestConfig             *CreateTransmissionTaskBodyDestConfig       `json:"DestConfig,omitempty"`
+	EnableTaskPool         *bool                                       `json:"EnableTaskPool,omitempty"` // true 时尝试认领池化任务，未传或 false 使用原创建流程。
 	IdempotencyKey         *string                                     `json:"IdempotencyKey,omitempty"`
 	ProjectName            *string                                     `json:"ProjectName,omitempty"`
 	SolutionSettings       *CreateTransmissionTaskBodySolutionSettings `json:"SolutionSettings,omitempty"`
