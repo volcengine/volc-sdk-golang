@@ -10,6 +10,12 @@ import (
 	"testing"
 )
 
+// realRequest is a test-only wrapper; tests exercise one prepared HTTP attempt without retries.
+func (c *LsClient) realRequest(ctx context.Context, method, uri string, headers map[string]string, body []byte) (*http.Response, error) {
+	c.prepareRequestHeaders(headers, body)
+	return c.realRequestWithDigest(ctx, method, uri, headers, body, &requestBodyDigest{})
+}
+
 type rtFunc func(*http.Request) (*http.Response, error)
 
 func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) {

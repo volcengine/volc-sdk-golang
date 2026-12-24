@@ -23,8 +23,12 @@ type VikingDBService struct {
 	Client *base.Client
 }
 
-func NewVikingDBService(host string, region string, ak string, sk string, scheme string) *VikingDBService {
+// NewVikingDBService accepts an optional session token for temporary credentials.
+func NewVikingDBService(host string, region string, ak string, sk string, scheme string, sessionToken ...string) *VikingDBService {
 	client := base.NewClient(getServiceInfo(host, region, ak, sk, scheme), getApiInfo())
+	if len(sessionToken) > 0 {
+		client.SetSessionToken(sessionToken[0])
+	}
 	vikingDBService := &VikingDBService{
 		Client: client,
 	}

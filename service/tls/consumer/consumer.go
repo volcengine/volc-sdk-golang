@@ -3,7 +3,6 @@ package consumer
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -118,6 +117,9 @@ func newConsumer(ctx context.Context, conf *Config, consumeFunc func(topicID str
 	heartbeatExpiredCh := make(chan struct{})
 	commitCh := make(chan struct{})
 	stats := newConsumerStatsState(conf.MetricsLevel)
+	heartbeat := newHeartbeatRunner(logger, client, conf, heartbeatExpiredCh, stats)
+	checkpoint := newCheckpointManager(logger, conf, client, commitCh, stats)
+	heartbeat.onShardsUpdated = checkpoint.updateAssignments
 
 	return &consumer{
 		ctx:                ctx,
@@ -126,8 +128,8 @@ func newConsumer(ctx context.Context, conf *Config, consumeFunc func(topicID str
 		consumeFunc:        consumeFunc,
 		heartbeatExpiredCh: heartbeatExpiredCh,
 		commitCh:           commitCh,
-		heartbeat:          newHeartbeatRunner(logger, client, conf, heartbeatExpiredCh, stats),
-		checkpoint:         newCheckpointManager(logger, conf, client, commitCh, stats),
+		heartbeat:          heartbeat,
+		checkpoint:         checkpoint,
 		workerMap:          make(map[string]*logConsumer),
 		workerWG:           &sync.WaitGroup{},
 		mainLoopDone:       make(chan struct{}),
@@ -178,14 +180,13 @@ func (c *consumer) Start() error {
 			// GetStats holds the matching read lock, so it cannot observe a
 			// closed/frozen or running/frozen mixed snapshot during this change.
 			c.stats.resumeForStart()
-			// A failed final checkpoint flush may intentionally leave entries in
-			// checkpointMap. Rebuild the observer-only pending/HWM facts from that
-			// real map for the new collection generation instead of dropping them.
+			// A new run reads the server position even if the last flush failed.
+			// Another shard owner may have advanced it since this run stopped.
 			if c.checkpoint != nil {
+				c.checkpoint.mapLock.Lock()
+				c.checkpoint.checkpointMap = make(map[string]*checkpointInfo)
+				c.checkpoint.mapLock.Unlock()
 				c.checkpoint.resetObservation()
-				if c.stats.isEnabled() {
-					c.checkpoint.observeCurrentHighWatermark()
-				}
 			}
 		}
 		c.wg = &sync.WaitGroup{}
@@ -309,23 +310,23 @@ func (c *consumer) consumerStop() {
 }
 
 func (c *consumer) handleShards(shards []*tls.ConsumeShard) {
+	assignments := c.checkpoint.currentAssignments()
 	newShardsSet := make(map[string]*tls.ConsumeShard)
 	for _, shard := range shards {
-		newShardsSet[fmt.Sprintf("%s%s%d", shard.TopicID, Delimiter, shard.ShardID)] = shard
+		if shard == nil {
+			continue
+		}
+		key := shardKey(shard)
+		if assignments == nil || assignments[key] != 0 {
+			newShardsSet[key] = shard
+		}
 	}
 
 	c.stateMu.Lock()
 	oldCount := len(c.workerMap)
 	for shardName, lc := range c.workerMap {
 		if _, ok := newShardsSet[shardName]; !ok {
-			// Worker is being removed (rebalance). Mark it retired so its
-			// in-flight task knows not to leave a held/ready batch, and
-			// idempotently release any batch it currently holds. The worker
-			// pointer is dropped from workerMap here; it is NOT retained in
-			// any registry (no unbounded state). Its in-flight goroutine is
-			// still tracked by the shared workerWG, so Stop() will wait for it.
-			lc.markRetired()
-			lc.releaseHeldBatchIfAny()
+			lc.retire()
 			delete(c.workerMap, shardName)
 		}
 	}
@@ -333,7 +334,10 @@ func (c *consumer) handleShards(shards []*tls.ConsumeShard) {
 	added := 0
 	for shardName, shardInfo := range newShardsSet {
 		lc, ok := c.workerMap[shardName]
-		if !ok || lc.loadStatus() == waitForRestart {
+		if !ok || lc.assignment != assignments[shardName] || lc.loadStatus() == waitForRestart {
+			if ok {
+				lc.retire()
+			}
 			c.workerMap[shardName] = c.newLogConsumer(shardInfo)
 			if !ok {
 				added++
@@ -373,8 +377,10 @@ func (c *consumer) newLogConsumer(consumeShard *tls.ConsumeShard) *logConsumer {
 	if ctx == nil {
 		ctx = c.ctx
 	}
+	ctx, cancel := context.WithCancel(ctx)
 	lc := &logConsumer{
 		ctx:                ctx,
+		cancel:             cancel,
 		wg:                 c.workerWG, // shared consumer-level WaitGroup; constant space
 		client:             c.client,
 		logger:             c.logger,
@@ -382,6 +388,7 @@ func (c *consumer) newLogConsumer(consumeShard *tls.ConsumeShard) *logConsumer {
 		statusLock:         &sync.RWMutex{},
 		status:             pending,
 		shard:              consumeShard,
+		assignment:         c.checkpoint.currentAssignments()[shardKey(consumeShard)],
 		consumeFunc:        c.consumeFunc,
 		checkpoint:         c.checkpoint,
 		heartbeatRestartCh: c.heartbeatExpiredCh,

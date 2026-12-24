@@ -187,7 +187,9 @@ func (c *LsClient) ModifyAlarmWebhookIntegration(request *ModifyAlarmWebhookInte
 		"Content-Type": "application/json",
 	}
 
-	bytesBody, err := json.Marshal(request)
+	wire := *request
+	wire.WebhookType = webhookIntegrationType(request.WebhookType)
+	bytesBody, err := json.Marshal(&wire)
 	if err != nil {
 		return nil, err
 	}
@@ -221,8 +223,9 @@ func (c *LsClient) DescribeAlarms(request *DescribeAlarmsRequest) (r *DescribeAl
 		"Content-Type": "application/json",
 	}
 
-	params := map[string]string{
-		"ProjectId": request.ProjectID,
+	params := map[string]string{}
+	if request.ProjectID != "" {
+		params["ProjectId"] = request.ProjectID
 	}
 
 	if request.ProjectName != nil {
@@ -297,11 +300,17 @@ func (c *LsClient) DescribeAlarms(request *DescribeAlarmsRequest) (r *DescribeAl
 }
 
 func (c *LsClient) CreateAlarmWebhookIntegration(request *CreateAlarmWebhookIntegrationRequest) (r *CreateAlarmWebhookIntegrationResponse, e error) {
+	if err := request.CheckValidation(); err != nil {
+		return nil, NewClientError(err)
+	}
+
 	reqHeaders := map[string]string{
 		"Content-Type": "application/json",
 	}
 
-	bytesBody, err := json.Marshal(request)
+	wire := *request
+	wire.WebhookType = webhookIntegrationType(request.WebhookType)
+	bytesBody, err := json.Marshal(&wire)
 	if err != nil {
 		return nil, err
 	}
@@ -515,7 +524,7 @@ func (c *LsClient) DescribeAlarmWebhookIntegrations(request *DescribeAlarmWebhoo
 	}
 
 	if request.WebhookType != nil {
-		params["WebhookType"] = *request.WebhookType
+		params["WebhookType"] = webhookIntegrationType(*request.WebhookType)
 	}
 
 	body := map[string]string{}

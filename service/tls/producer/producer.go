@@ -222,6 +222,85 @@ func validateField(val, min, max, defaultVal interface{}) interface{} {
 	}
 }
 
+// preparedLogMeasurement holds the allocation-free wire-size facts for one log
+// after deterministic time preparation. SendLogs' first pass and
+// prepareBatchLog share this calculation so preflight and commit agree.
+type preparedLogMeasurement struct {
+	logSize         int64
+	reservationSize int64
+	wireSize        int64
+}
+
+// measurePreparedLog computes the encoded log size and the payload reservation
+// for one log without mutating it or retaining a per-log copy. The result
+// matches prepareBatchLog's post-EnsureLogTime accounting.
+func measurePreparedLog(log *pb.Log, key BatchKey, tags *sharedLogTags, enableNanosecond bool) preparedLogMeasurement {
+	logSize := int64(preparedLogWireSize(log, enableNanosecond))
+	groupSize := newLogGroup(key, nil).Size() + sizeOfBytesField(int(logSize))
+	reservationSize := int64(sizeOfBytesField(groupSize))
+	wireSize := reservationSize
+	if tags != nil {
+		wireSize = int64(sizeOfBytesField(groupSize + tags.wireBytes))
+	}
+	return preparedLogMeasurement{
+		logSize:         logSize,
+		reservationSize: reservationSize,
+		wireSize:        wireSize,
+	}
+}
+
+// preparedLogWireSize returns the encoded size log will have after
+// EnsureLogTime fills a non-positive Time. It neither mutates log nor replaces
+// its TimeNs oneof value.
+func preparedLogWireSize(log *pb.Log, enableNanosecond bool) int {
+	if log.Time > 0 {
+		return log.Size()
+	}
+	filled := *log
+	filled.Time = time.Now().UnixNano() / int64(time.Millisecond)
+	size := filled.Size()
+	if enableNanosecond && log.OptionalTimeNs == nil {
+		size += (&pb.Log_TimeNs{}).Size()
+	}
+	return size
+}
+
+// preparedLogSizeError applies the deterministic per-log size policy shared by
+// the group preflight and the per-log prepare path.
+func preparedLogSizeError(measured preparedLogMeasurement, totalSizeLnBytes int64) error {
+	if measured.logSize > MaxBatchSize {
+		return errors.New("the log size " + strconv.FormatInt(measured.logSize, 10) + " is larger than the max batch size " + strconv.FormatInt(MaxBatchSize, 10))
+	}
+	if measured.logSize > totalSizeLnBytes {
+		return errors.New("the log size " + strconv.FormatInt(measured.logSize, 10) + "is larger than the total size " + strconv.FormatInt(totalSizeLnBytes, 10))
+	}
+	if measured.wireSize > MaxBatchSize {
+		return errors.New("the encoded log group size " + strconv.FormatInt(measured.wireSize, 10) + " is larger than the max batch size " + strconv.FormatInt(MaxBatchSize, 10))
+	}
+	return nil
+}
+
+// logPayloadNeverFits reports whether one log's reservation plus its optional
+// shared tags exceeds payloadLimit even with an empty budget. This mirrors the
+// limiter's empty-queue head comparison. The subtraction form is overflow-safe
+// because reservationSize is known not to exceed payloadLimit here.
+func logPayloadNeverFits(reservationSize, tagWireBytes, payloadLimit int64) bool {
+	if reservationSize > payloadLimit {
+		return true
+	}
+	return tagWireBytes > payloadLimit-reservationSize
+}
+
+// Match the normal admission counters when preflight rejects a group.
+func (producer *producer) rejectGroupPreflightPayloadAdmission() error {
+	if limiter := producer.memoryLimiter; limiter != nil {
+		if observed := limiter.recordRejected(true, &limiter.payloadRejected); observed {
+			producer.stats.addRejectedManagedAdmission(1)
+		}
+	}
+	return ErrMemoryTimeout
+}
+
 func (producer *producer) SendLog(shardHash, topic, source string, filename string, log *pb.Log, callBack CallBack) error {
 	if handled, err := producer.handleCircuitOpenBeforeEnqueue(callBack, 1); handled {
 		return err
@@ -265,20 +344,69 @@ func (producer *producer) SendLogs(shardHash, topic, source, filename string, lo
 		producer.recordWaitTimeRejection(err)
 		return err
 	}
+	if logs == nil {
+		return errors.New("log group is nil")
+	}
 
+	var logTags *sharedLogTags
+	if len(logs.Logs) > 0 && len(logs.LogTags) > 0 {
+		for _, tag := range logs.LogTags {
+			if tag == nil {
+				return errors.New("log group contains a nil tag")
+			}
+		}
+		logTags = &sharedLogTags{
+			input:     logs.LogTags,
+			wireBytes: (&pb.LogGroup{LogTags: logs.LogTags}).Size(),
+		}
+		defer func() { logTags.input = nil }()
+	}
+
+	key := BatchKey{
+		Topic:       topic,
+		Source:      source,
+		ShardHash:   shardHash,
+		FileName:    filename,
+		ContextFlow: logs.ContextFlow,
+		CallBackFun: callBack,
+	}
+	var tagWireBytes int64
+	if logTags != nil {
+		tagWireBytes = int64(logTags.wireBytes)
+	}
+
+	// Pass 1: deterministic whole-group preflight in constant extra memory.
+	// No slice sized by the group and no per-log copy is retained; the automatic
+	// time is accounted for by measurePreparedLog without touching the logs.
+	limiter := producer.memoryLimiter
+	for i, mlog := range logs.Logs {
+		if err := validateProducerLog(mlog); err != nil {
+			producer.recordInvalidArgumentRejection()
+			return err
+		}
+		measured := measurePreparedLog(mlog, key, logTags, producer.config.EnableNanosecond)
+		if err := preparedLogSizeError(measured, producer.config.TotalSizeLnBytes); err != nil {
+			producer.recordInvalidArgumentRejection()
+			return err
+		}
+		if limiter != nil && logPayloadNeverFits(measured.reservationSize, tagWireBytes, limiter.payloadLimit) {
+			return producer.rejectGroupPreflightPayloadAdmission()
+		}
+		// With a full budget, a nonblocking call cannot even enqueue its first log.
+		if i == 0 && producer.memoryBlockTimeout == 0 && limiter != nil && limiter.Used() >= limiter.payloadLimit {
+			return producer.rejectGroupPreflightPayloadAdmission()
+		}
+	}
+
+	// Pass 2: create one owned BatchLog per item and submit in original order
+	// through the shared putToDispatcher path. It creates the time-fill copy only
+	// for logs that need one; runtime budget and backpressure stay unchanged.
 	for _, mlog := range logs.Logs {
 		batchLog := &BatchLog{
-			Key: BatchKey{
-				Topic:       topic,
-				Source:      source,
-				ShardHash:   shardHash,
-				FileName:    filename,
-				ContextFlow: logs.ContextFlow,
-				CallBackFun: callBack,
-			},
-			Log: mlog,
+			Key:     key,
+			Log:     mlog,
+			logTags: logTags,
 		}
-
 		if err := producer.putToDispatcher(batchLog); err != nil {
 			return err
 		}
@@ -288,7 +416,13 @@ func (producer *producer) SendLogs(shardHash, topic, source, filename string, lo
 }
 
 func (producer *producer) handleCircuitOpenBeforeEnqueue(callBack CallBack, callbackCount int) (bool, error) {
-	if producer == nil || producer.failureController == nil || !producer.failureController.rejectNewData() {
+	if producer == nil {
+		return false, nil
+	}
+	if atomic.LoadInt32(&producer.closing) != 0 {
+		return true, errProducerClosed
+	}
+	if producer.failureController == nil || !producer.failureController.rejectNewData() {
 		return false, nil
 	}
 	return producer.rejectForCircuitOpen(callBack, callbackCount)
@@ -409,23 +543,26 @@ func memoryBlockTimeout(config *Config) time.Duration {
 	return 0
 }
 
-func (producer *producer) reserveBatchLog(batchLog *BatchLog, bytes int64) (bool, bool, error) {
-	if producer == nil || producer.memoryLimiter == nil || batchLog == nil || bytes <= 0 {
+func (producer *producer) reserveBatchLog(batchLog *BatchLog, logBytes int64) (bool, bool, error) {
+	if producer == nil || producer.memoryLimiter == nil || batchLog == nil || logBytes <= 0 {
 		return false, false, nil
 	}
-	if producer.memoryBlockTimeout == 0 {
-		rejected, observed, err := producer.memoryLimiter.acquirePayloadOutcome(bytes, 0)
-		if err != nil {
-			return rejected, observed, err
-		}
-		batchLog.setReservedBytes(bytes)
-		return false, false, nil
+	limiter := producer.memoryLimiter
+	var done <-chan struct{}
+	if producer.memoryBlockTimeout != 0 {
+		done = producer.closeCh
 	}
-	rejected, observed, err := producer.memoryLimiter.acquirePayloadWithCancelOutcome(bytes, producer.memoryBlockTimeout, producer.closeCh)
+	var rejected, observed bool
+	var err error
+	if tags := batchLog.logTags; tags != nil {
+		rejected, observed, err = limiter.acquireTaggedPayload(logBytes, tags, producer.memoryBlockTimeout, done)
+	} else {
+		rejected, observed, err = limiter.acquirePayloadWithCancelOutcome(logBytes, producer.memoryBlockTimeout, done)
+	}
 	if err != nil {
 		return rejected, observed, err
 	}
-	batchLog.setReservedBytes(bytes)
+	batchLog.setReservedBytes(logBytes)
 	return false, false, nil
 }
 
@@ -437,8 +574,13 @@ func (producer *producer) releaseBatchLog(batchLog *BatchLog) {
 		producer.failureController.releasePermit()
 	}
 	if producer.memoryLimiter != nil {
-		producer.memoryLimiter.releasePayloadFrom(payloadStageIngress, batchLog.reservedMemoryBytes())
+		reserved := batchLog.reservedMemoryBytes()
+		if batchLog.logTags != nil && reserved > 0 {
+			batchLog.logTags.moveReference(producer.memoryLimiter, payloadStageIngress, payloadStageUnowned)
+		}
+		producer.memoryLimiter.releasePayloadFrom(payloadStageIngress, reserved)
 	}
+	batchLog.logTags = nil
 	batchLog.clearReservation()
 }
 
@@ -529,29 +671,49 @@ func (producer *producer) waitActiveSends() {
 	}
 }
 
-func (producer *producer) putToDispatcher(batchLog *BatchLog) (err error) {
-	if batchLog.Log.Time == 0 {
-		batchLog.Log.Time = time.Now().UnixNano() / time.Millisecond.Nanoseconds()
-	}
-
-	logSize := int64(GetLogSize(batchLog.Log))
-	if logSize > MaxBatchSize {
-		err = errors.New("the log size " + strconv.FormatInt(logSize, 10) + " is larger than the max batch size " + strconv.FormatInt(MaxBatchSize, 10))
-		if producer.metricsEnabled() {
-			atomic.AddInt64(&producer.stats.rejectedInvalidArgument, 1)
-		}
+func (producer *producer) putToDispatcher(batchLog *BatchLog) error {
+	reservationSize, err := producer.prepareBatchLog(batchLog)
+	if err != nil {
 		return err
 	}
+	return producer.commitPreparedBatchLog(batchLog, reservationSize)
+}
 
-	if logSize > producer.config.TotalSizeLnBytes {
-		err = errors.New("the log size " + strconv.FormatInt(logSize, 10) + "is larger than the total size " + strconv.FormatInt(producer.config.TotalSizeLnBytes, 10))
-		if producer.metricsEnabled() {
-			atomic.AddInt64(&producer.stats.rejectedInvalidArgument, 1)
-		}
-		return err
+func (producer *producer) recordInvalidArgumentRejection() {
+	if producer.metricsEnabled() {
+		atomic.AddInt64(&producer.stats.rejectedInvalidArgument, 1)
 	}
-	batchLog.setLogSize(logSize)
+}
 
+// prepareBatchLog performs the per-log validation, time copy, and size
+// calculations for one log. SendLogs calls it in its commit pass for each item;
+// direct putToDispatcher calls it once and then commits the result. The pure
+// size math is shared with the whole-group preflight via measurePreparedLog.
+func (producer *producer) prepareBatchLog(batchLog *BatchLog) (int64, error) {
+	if err := validateProducerLog(batchLog.Log); err != nil {
+		producer.recordInvalidArgumentRejection()
+		return 0, err
+	}
+
+	// Only zero-time logs need a caller-independent copy so the automatic time
+	// does not mutate the caller's log. Explicit times follow the original path.
+	if batchLog.Log.Time <= 0 {
+		logCopy := *batchLog.Log
+		EnsureLogTime(&logCopy, producer.config.EnableNanosecond)
+		batchLog.Log = &logCopy
+	}
+
+	measured := measurePreparedLog(batchLog.Log, batchLog.Key, batchLog.logTags, producer.config.EnableNanosecond)
+	if err := preparedLogSizeError(measured, producer.config.TotalSizeLnBytes); err != nil {
+		producer.recordInvalidArgumentRejection()
+		return 0, err
+	}
+	batchLog.setLogSize(measured.logSize)
+
+	return measured.reservationSize, nil
+}
+
+func (producer *producer) commitPreparedBatchLog(batchLog *BatchLog, reservationSize int64) (err error) {
 	if !producer.beginSend() {
 		err = errProducerClosed
 		if producer.metricsEnabled() {
@@ -587,7 +749,7 @@ func (producer *producer) putToDispatcher(batchLog *BatchLog) (err error) {
 	batchLog.setCircuitPermit(permit)
 
 	memoryRejected, rejectionObserved := false, false
-	if memoryRejected, rejectionObserved, err = producer.reserveBatchLog(batchLog, estimateBatchLogReservationBytes(batchLog, logSize)); err != nil {
+	if memoryRejected, rejectionObserved, err = producer.reserveBatchLog(batchLog, reservationSize); err != nil {
 		producer.releaseBatchLog(batchLog)
 		if memoryRejected {
 			if rejectionObserved {
@@ -651,6 +813,17 @@ func (producer *producer) putToDispatcher(batchLog *BatchLog) (err error) {
 }
 
 func (producer *producer) Start() {
+	producer.metricsMu.Lock()
+	if atomic.LoadInt32(&producer.closing) != 0 || atomic.LoadInt32(&producer.started) != 0 {
+		producer.metricsMu.Unlock()
+		return
+	}
+	producer.startWorkers()
+	producer.metricsMu.Unlock()
+	level.Info(producer.logger).Log("msg", "producer start")
+}
+
+func (producer *producer) startWorkers() {
 	atomic.StoreInt32(&producer.started, 1)
 	// Enable retry-queue HWM tracking for the current level. Runtime changes use
 	// the same mutex-protected queue switch in SetMetricsLevel.
@@ -663,8 +836,6 @@ func (producer *producer) Start() {
 	producer.dispatcherWaitGroup.Add(2)
 	go producer.dispatcher.checkBatchTime(producer.dispatcherWaitGroup, producer.config)
 	go producer.dispatcher.run(producer.dispatcherWaitGroup)
-
-	level.Info(producer.logger).Log("msg", "producer start")
 }
 
 func (producer *producer) Close() {
@@ -678,6 +849,9 @@ func (producer *producer) Close() {
 		producer.waitActiveSends()
 
 		close(producer.threadPool.sender.stopCh)
+		if atomic.LoadInt32(&producer.started) == 0 && len(producer.dispatcher.newLogRecvChan) > 0 {
+			producer.startWorkers()
+		}
 
 		close(producer.dispatcher.stopCh)
 		producer.dispatcherWaitGroup.Wait()

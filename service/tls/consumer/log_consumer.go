@@ -22,6 +22,7 @@ var (
 
 type logConsumer struct {
 	ctx    context.Context
+	cancel context.CancelFunc
 	wg     *sync.WaitGroup
 	client tls.Client
 	logger log.Logger
@@ -30,16 +31,23 @@ type logConsumer struct {
 	statusLock         *sync.RWMutex
 	status             int
 	shard              *tls.ConsumeShard
+	assignment         uint64
 	consumeFunc        func(topicID string, shardID int, l *pb.LogGroupList)
 	checkpoint         *checkpointManager
 	heartbeatRestartCh chan<- struct{}
 	commitCh           chan<- struct{}
 
 	nextCheckpoint            string
+	batchCheckpoint           string
 	currLogGroupList          *pb.LogGroupList
 	lastBackoffTime           time.Time
 	dispatchStartTime         time.Time // set when batch handed to SDK; read by consume via statusLock happens-before
 	dispatchLatencyGeneration uint64
+
+	// Protected by statusLock. Preserve the old callback slot and the time
+	// spent in a slow callback without retaining a successfully delivered page.
+	consumeTickPending bool
+	resumeAt           time.Time
 
 	stats *consumerStatsState
 
@@ -60,7 +68,7 @@ type logConsumer struct {
 }
 
 func (lc *logConsumer) run() {
-	switch lc.loadStatus() {
+	switch lc.statusForTick(time.Now()) {
 	case pending:
 		lc.setStatus(initializing)
 		lc.wg.Add(1)
@@ -69,7 +77,7 @@ func (lc *logConsumer) run() {
 	case readyToFetch:
 		lc.setStatus(fetching)
 		lc.wg.Add(1)
-		go lc.runWithStatus(lc.fetchData, readyToConsume, readyToFetch, readyToFetch, backoff)
+		go lc.fetchAndConsume()
 	case fetching:
 	case readyToConsume:
 		lc.setStatus(consuming)
@@ -83,11 +91,65 @@ func (lc *logConsumer) run() {
 	}
 }
 
+func (lc *logConsumer) statusForTick(now time.Time) int {
+	lc.statusLock.Lock()
+	defer lc.statusLock.Unlock()
+	if lc.consumeTickPending {
+		lc.consumeTickPending = false
+		if lc.status == consuming {
+			// The old scheduler would have started this callback now.
+			lc.resumeAt = now
+		}
+		return nop
+	}
+	if now.Before(lc.resumeAt) {
+		return nop
+	}
+	return lc.status
+}
+
+func (lc *logConsumer) fetchAndConsume() {
+	defer lc.wg.Done()
+	if lc.stats != nil {
+		defer lc.releaseIfRetired()
+	}
+	if lc.ctx.Err() != nil {
+		return
+	}
+	if next := lc.step(lc.fetchData, readyToConsume, readyToFetch, readyToFetch, backoff); next != readyToConsume {
+		lc.setStatus(next)
+		return
+	}
+
+	lc.statusLock.Lock()
+	lc.status = consuming
+	lc.consumeTickPending = true
+	lc.resumeAt = time.Time{}
+	lc.statusLock.Unlock()
+
+	started := time.Now()
+	next := lc.step(lc.consume, readyToFetch, readyToConsume, readyToConsume, nop)
+	elapsed := time.Since(started)
+
+	lc.statusLock.Lock()
+	if !lc.resumeAt.IsZero() {
+		lc.resumeAt = lc.resumeAt.Add(elapsed)
+	}
+	lc.status = next
+	lc.statusLock.Unlock()
+}
+
 // markRetired flags the worker as removed from workerMap. Called under
 // stateMu during rebalance/shutdown. After this is set, any in-flight task
 // that holds a batch will release it on exit (see releaseIfRetired).
 func (lc *logConsumer) markRetired() {
 	atomic.StoreInt32(&lc.retired, 1)
+}
+
+func (lc *logConsumer) retire() {
+	lc.checkpoint.discardWorker(lc)
+	lc.cancel()
+	lc.releaseHeldBatchIfAny()
 }
 
 // releaseIfRetired is deferred in every worker task goroutine. If the worker
@@ -100,44 +162,40 @@ func (lc *logConsumer) releaseIfRetired() {
 	}
 }
 
-// runWithStatus runs f and transitions the worker status based on the result.
-// It owns worker completion: the shared workerWG is always Done()'d on exit,
-// and releaseIfRetired() runs when stats is active (held/retired exists only for
-// stats balancing).
-//
-// Defer ordering (LIFO): the body recover is registered last so it runs first,
-// then releaseIfRetired, then wg.Done(). This preserves body panic recovery
-// (status set to ifPanic) without swallowing WaitGroup bookkeeping: Done() is
-// unconditional and outermost so it always runs, even if releaseIfRetired or the
-// recover itself misbehave. releaseIfRetired completes before Done() so a
-// retiring worker's held batch is balanced before workerWG reaches zero.
+// Both worker entry points release retired batches before signaling completion.
 func (lc *logConsumer) runWithStatus(f func() error, ifDone int, ifErr int, ifPanic int, ifBusy int) {
 	defer lc.wg.Done()
 	if lc.stats != nil {
 		defer lc.releaseIfRetired()
 	}
+	if lc.ctx.Err() != nil {
+		return
+	}
+	lc.setStatus(lc.step(f, ifDone, ifErr, ifPanic, ifBusy))
+}
+
+// Keep recovery local to the stage: fetch failures retry the cursor, while
+// callback failures retain the same page. Older Go versions recover panic(nil)
+// with a nil value, so establish the retry state before invoking f.
+func (lc *logConsumer) step(f func() error, ifDone, ifErr, ifPanic, ifBusy int) (next int) {
+	next = ifPanic
 	defer func() {
 		if r := recover(); r != nil {
-			lc.setStatus(ifPanic)
-
-			level.Error(lc.logger).Log("panic", "panic happened during fetching data. info: "+string(debug.Stack()))
+			_ = level.Error(lc.logger).Log("panic", "consumer worker panic. info: "+string(debug.Stack()))
 		}
 	}()
 
 	if err := f(); err != nil {
 		switch err {
 		case errBusy:
-			lc.setStatus(ifBusy)
+			return ifBusy
 		case errHeartbeatExpired:
-			lc.setStatus(waitForRestart)
+			return waitForRestart
 		default:
-			lc.setStatus(ifErr)
+			return ifErr
 		}
-
-		return
 	}
-
-	lc.setStatus(ifDone)
+	return ifDone
 }
 
 func (lc *logConsumer) setStatus(status int) {
@@ -159,6 +217,9 @@ func (lc *logConsumer) loadStatus() int {
 }
 
 func (lc *logConsumer) init() error {
+	if err := lc.checkpoint.waitForUpload(lc.ctx, lc.shard); err != nil {
+		return err
+	}
 	checkpointResp, err := lc.client.DescribeCheckPoint(&tls.DescribeCheckPointRequest{
 		ProjectID:         lc.conf.ProjectID,
 		TopicID:           lc.shard.TopicID,
@@ -195,18 +256,14 @@ func (lc *logConsumer) init() error {
 }
 
 func (lc *logConsumer) fetchData() error {
-	var fetchGeneration uint64
-	fetchFailed := true
-	if lc.stats != nil {
-		fetchGeneration = lc.stats.beginFetchCall()
-		defer func() { lc.stats.finishFetchCall(fetchGeneration, fetchFailed) }()
-	}
 	compressType := lc.conf.CompressType
 	consumeReq := tls.ConsumeLogsRequest{
 		TopicID:           lc.shard.TopicID,
 		ShardID:           lc.shard.ShardID,
 		Cursor:            lc.nextCheckpoint,
 		LogGroupCount:     &lc.conf.MaxFetchLogGroupCount,
+		LogSize:           lc.conf.MaxFetchLogSize,
+		LogCount:          lc.conf.MaxFetchLogCount,
 		Compression:       &compressType,
 		ConsumerGroupName: &lc.conf.ConsumerGroupName,
 		ConsumerName:      &lc.conf.ConsumerName,
@@ -216,19 +273,21 @@ func (lc *logConsumer) fetchData() error {
 
 	_ = level.Debug(lc.logger).Log("msg", "fetch start", "topic", lc.shard.TopicID, "shard", lc.shard.ShardID, "req_cursor", consumeReq.Cursor, "count_req", lc.conf.MaxFetchLogGroupCount, "compress", compressType, "original", consumeReq.Original)
 
-	// fetch_call_duration: time for one ConsumeLogs call (incl. internal retry).
-	// time.Now() only when latency is on (off path: no clock call).
-	var fetchStart time.Time
-	var fetchLatencyGeneration uint64
-	if lc.stats != nil {
-		fetchLatencyGeneration = lc.stats.currentDetailedGeneration()
-	}
-	if fetchLatencyGeneration != 0 {
-		fetchStart = lc.stats.nowFunc()
-	}
-	fetchResp, err := lc.client.ConsumeLogs(&consumeReq)
-	if lc.stats != nil && lc.stats.detailedGenerationEnabled(fetchLatencyGeneration) {
-		lc.stats.fetchCallDuration.observeSince(fetchStart, lc.stats.nowFunc)
+	fetchResp, err, fetchGeneration := lc.fetch(&consumeReq)
+	if err != nil && fetchResp != nil && consumeReq.Original && lc.ctx.Err() == nil {
+		if clientErr := tls.NewClientError(err); clientErr.HTTPCode == -1 && clientErr.Code == tls.ErrInvalidContent {
+			if !lc.conf.DisableSkipInvalidOriginalFrame && len(fetchResp.InvalidOriginalFrames) != 0 &&
+				fetchResp.Cursor != "" && fetchResp.Cursor != consumeReq.Cursor {
+				lc.logSkippedFrames(consumeReq.Cursor, fetchResp)
+				err = nil
+			} else {
+				// Incomplete pages have no trusted partial result. Only the
+				// ordinary response can authorize progress from this cursor.
+				_ = level.Warn(lc.logger).Log("msg", "retry invalid original data using ConsumeLogs", "topic", lc.shard.TopicID, "shard", lc.shard.ShardID, "req_cursor", consumeReq.Cursor, "request_id", clientErr.RequestID, "error", clientErr.Message)
+				consumeReq.Original = false
+				fetchResp, err, fetchGeneration = lc.fetch(&consumeReq)
+			}
+		}
 	}
 	if err != nil {
 		clientErr := tls.NewClientError(err)
@@ -238,6 +297,9 @@ func (lc *logConsumer) fetchData() error {
 		}
 
 		if clientErr.Code == tls.ErrConsumerHeartbeatExpired {
+			// The server has rejected this worker's assignment. Discard its
+			// pending cursor before asking the heartbeat and checkpoint loops to run.
+			lc.checkpoint.discardWorker(lc)
 			// Both channels are unbuffered and their receivers (heartbeat runner
 			// / checkpoint manager) may have exited after Stop() cancelled the
 			// runtime context. A blocking send here would wedge the worker
@@ -257,46 +319,14 @@ func (lc *logConsumer) fetchData() error {
 			return errHeartbeatExpired
 		}
 
-		if clientErr.Code == tls.ErrInvalidContent {
-			var groups int
-			if fetchResp != nil && fetchResp.Logs != nil {
-				groups = len(fetchResp.Logs.LogGroups)
-			}
-			_ = level.Error(lc.logger).Log("msg", "fetch invalid data", "topic", lc.shard.TopicID, "shard", lc.shard.ShardID, "req_cursor", lc.nextCheckpoint, "resp_count", fetchResp.Count, "resp_cursor", fetchResp.Cursor, "resp_groups", groups, "request_id", fetchResp.RequestID)
-			lc.currLogGroupList = fetchResp.Logs
-			// dispatch_delay start: batch handed to SDK (ErrInvalidContent path).
-			var dispatchGeneration uint64
-			if lc.stats != nil {
-				dispatchGeneration = lc.stats.currentDetailedGeneration()
-			}
-			if dispatchGeneration != 0 {
-				lc.dispatchStartTime = lc.stats.nowFunc()
-				lc.dispatchLatencyGeneration = dispatchGeneration
-			} else {
-				lc.dispatchStartTime = time.Time{}
-				lc.dispatchLatencyGeneration = 0
-			}
-			if len(fetchResp.Cursor) != 0 {
-				lc.nextCheckpoint = fetchResp.Cursor
-			}
-			// Mirror the success path: account for the held batch so consume()
-			// can balance the counters. Only non-empty batches are held.
-			if lc.stats != nil && fetchResp.Logs != nil && len(fetchResp.Logs.LogGroups) > 0 {
-				if lc.stats.generationEnabled(fetchGeneration) {
-					lc.stats.incHeldBatchRefs()
-					lc.stats.incReadyToProcess()
-					atomic.StoreUint64(&lc.heldGeneration, fetchGeneration)
-					atomic.StoreInt32(&lc.held, 1)
-				}
-			}
-			return nil
-		}
-
 		_ = level.Error(lc.logger).Log("msg", "fetch failed", "topic", lc.shard.TopicID, "shard", lc.shard.ShardID, "req_cursor", lc.nextCheckpoint, "compress", compressType, "original", consumeReq.Original, "http_code", clientErr.HTTPCode, "code", clientErr.Code, "error", err.Error())
 
 		return err
 	}
 
+	if err := lc.ctx.Err(); err != nil {
+		return err
+	}
 	lc.currLogGroupList = fetchResp.Logs
 	// dispatch_delay start: batch handed to SDK. Set before status change
 	// (statusLock provides happens-before for consume to read). time.Now()
@@ -312,8 +342,13 @@ func (lc *logConsumer) fetchData() error {
 		lc.dispatchStartTime = time.Time{}
 		lc.dispatchLatencyGeneration = 0
 	}
-	if len(fetchResp.Cursor) != 0 {
+	lc.batchCheckpoint = ""
+	if fetchResp.Cursor != "" && fetchResp.Cursor != consumeReq.Cursor {
 		lc.nextCheckpoint = fetchResp.Cursor
+		lc.batchCheckpoint = fetchResp.Cursor
+	}
+	if len(lc.currLogGroupList.GetLogGroups()) == 0 {
+		lc.enqueueCheckpoint()
 	}
 	if lc.stats != nil && fetchResp.Logs != nil {
 		groups := int64(len(fetchResp.Logs.LogGroups))
@@ -334,10 +369,50 @@ func (lc *logConsumer) fetchData() error {
 			}
 		}
 	}
-	fetchFailed = false
 	_ = level.Debug(lc.logger).Log("msg", "fetch ok", "topic", lc.shard.TopicID, "shard", lc.shard.ShardID, "req_cursor", consumeReq.Cursor, "resp_count", fetchResp.Count, "resp_cursor", fetchResp.Cursor)
 
 	return nil
+}
+
+// Log once per page, including the first bad frame for diagnosis. Counts
+// come from frame metadata and may be missing or invalid.
+func (lc *logConsumer) logSkippedFrames(cursor string, resp *tls.ConsumeLogsResponse) {
+	first := resp.InvalidOriginalFrames[0]
+	var skipped int64
+	for _, frame := range resp.InvalidOriginalFrames {
+		if frame.LogCount > 0 {
+			skipped += int64(frame.LogCount)
+		}
+	}
+	_ = level.Warn(lc.logger).Log("msg", "skip invalid original log frames",
+		"topic", lc.shard.TopicID, "shard", lc.shard.ShardID, "request_id", resp.RequestID,
+		"req_cursor", cursor, "resp_cursor", resp.Cursor, "resp_count", resp.Count,
+		"invalid_frame_count", len(resp.InvalidOriginalFrames), "skipped_log_count", skipped,
+		"first_invalid_frame_index", first.Index, "first_invalid_frame_cursor", first.Cursor,
+		"compress", first.CompressType, "origin_len", first.OriginLen, "log_count", first.LogCount, "error", first.Err)
+}
+
+// Observe each ConsumeLogs call, including the normal-route fallback.
+func (lc *logConsumer) fetch(req *tls.ConsumeLogsRequest) (*tls.ConsumeLogsResponse, error, uint64) {
+	if lc.stats == nil {
+		resp, err := lc.client.ConsumeLogs(req)
+		return resp, err, 0
+	}
+	generation := lc.stats.beginFetchCall()
+	failed := true
+	defer func() { lc.stats.finishFetchCall(generation, failed) }()
+
+	latencyGeneration := lc.stats.currentDetailedGeneration()
+	var start time.Time
+	if latencyGeneration != 0 {
+		start = lc.stats.nowFunc()
+	}
+	resp, err := lc.client.ConsumeLogs(req)
+	if lc.stats.detailedGenerationEnabled(latencyGeneration) {
+		lc.stats.fetchCallDuration.observeSince(start, lc.stats.nowFunc)
+	}
+	failed = err != nil
+	return resp, err, generation
 }
 
 func (lc *logConsumer) consume() error {
@@ -356,6 +431,11 @@ func (lc *logConsumer) consume() error {
 	// released the batch, this CAS fails and consume() must NOT decrement
 	// again (no double-decrement / underflow).
 	lc.releaseHeldBatch()
+	if lc.ctx.Err() != nil || atomic.LoadInt32(&lc.retired) != 0 || !lc.checkpoint.ownsAssignment(shardKey(lc.shard), lc.assignment) {
+		lc.currLogGroupList = nil
+		lc.batchCheckpoint = ""
+		return errHeartbeatExpired
+	}
 
 	// dispatch_delay: time from batch handed to SDK to process callback start.
 	// Read dispatchStartTime (set by fetchData, published via statusLock
@@ -378,15 +458,23 @@ func (lc *logConsumer) consume() error {
 		logs += int64(len(group.Logs))
 	}
 	lc.processCurrentBatch(groups, logs)
-	if len(lc.nextCheckpoint) != 0 {
-		lc.checkpoint.addCheckpoint(&checkpointInfo{
-			shardInfo:  lc.shard,
-			checkpoint: lc.nextCheckpoint,
-		})
-		_ = level.Debug(lc.logger).Log("msg", "checkpoint enqueue", "topic", lc.shard.TopicID, "shard", lc.shard.ShardID, "checkpoint", lc.nextCheckpoint, "groups", len(lc.currLogGroupList.LogGroups))
-	}
+	lc.enqueueCheckpoint()
+
+	// Drop only the worker's reference to the page after the user callback and
+	// checkpoint enqueue have both succeeded. The callback may retain the same
+	// pointer itself; clearing this field never clears user-owned data. A panic
+	// unwinds before this point, so the page stays attached and is redelivered
+	// on retry. Empty pages return early above and keep their existing handling.
+	lc.currLogGroupList = nil
 
 	return nil
+}
+
+func (lc *logConsumer) enqueueCheckpoint() {
+	if lc.batchCheckpoint != "" && lc.checkpoint.addCheckpoint(lc, lc.batchCheckpoint) {
+		_ = level.Debug(lc.logger).Log("msg", "checkpoint enqueue", "topic", lc.shard.TopicID, "shard", lc.shard.ShardID, "checkpoint", lc.batchCheckpoint)
+	}
+	lc.batchCheckpoint = ""
 }
 
 // processCurrentBatch scopes process in-flight and outcome facts to the user

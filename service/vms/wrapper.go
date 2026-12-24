@@ -1,9 +1,13 @@
 package vms
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/volcengine/volc-sdk-golang/base"
 )
@@ -659,6 +663,142 @@ func (p *Vms) registerIndustrialId(req *RegisterIndustrialIdRequest) (*OperateRe
 	}
 }
 
+func (p *Vms) RegisterIndustrialId(req *RegisterIndustrialIdRequest) (*OperateResponse, int, error) {
+	if req == nil {
+		return nil, 0, errors.New("vms: RegisterIndustrialId request is nil")
+	}
+	return p.registerIndustrialId(req)
+}
+
+func (p *Vms) Click2CallCompanyAuth(req *Click2CallCompanyAuthRequest) (*Click2CallAuthResponse, int, error) {
+	if req == nil {
+		return nil, 0, errors.New("vms: Click2CallCompanyAuth request is nil")
+	}
+	resp := new(Click2CallAuthResponse)
+	statusCode, err := p.doJson("Click2CallCompanyAuth", req, resp)
+	if err != nil {
+		return nil, statusCode, err
+	}
+	return resp, statusCode, nil
+}
+
+func (p *Vms) Click2CallNumberAuth(req *Click2CallNumberAuthRequest) (*Click2CallAuthResponse, int, error) {
+	if req == nil {
+		return nil, 0, errors.New("vms: Click2CallNumberAuth request is nil")
+	}
+	resp := new(Click2CallAuthResponse)
+	statusCode, err := p.doJson("Click2CallNumberAuth", req, resp)
+	if err != nil {
+		return nil, statusCode, err
+	}
+	return resp, statusCode, nil
+}
+
+func (p *Vms) QueryRiskDenyInfo(req *QueryRiskDenyInfoRequest) (*QueryRiskDenyInfoResponse, int, error) {
+	if req == nil {
+		return nil, 0, errors.New("vms: QueryRiskDenyInfo request is nil")
+	}
+	resp := new(QueryRiskDenyInfoResponse)
+	statusCode, err := p.doJson("QueryRiskDenyInfo", req, resp)
+	if err != nil {
+		return nil, statusCode, err
+	}
+	return resp, statusCode, nil
+}
+
+func (p *Vms) QueryTaskList(req *QueryTaskListRequest) (*QueryTaskListResponse, int, error) {
+	if req == nil {
+		return nil, 0, errors.New("vms: QueryTaskList request is nil")
+	}
+	params := *req
+	if params.Limit == 0 {
+		params.Limit = 10
+	}
+	resp := new(QueryTaskListResponse)
+	statusCode, err := p.doJson("QueryTaskList", &params, resp)
+	if err != nil {
+		return nil, statusCode, err
+	}
+	return resp, statusCode, nil
+}
+
+func (p *Vms) NumberListScroll(req *NumberListScrollRequest) (*NumberListScrollResponse, int, error) {
+	if req == nil {
+		return nil, 0, errors.New("vms: NumberListScroll request is nil")
+	}
+	query := base.ToUrlValues(req)
+	setList(query, "NumberList", req.NumberList)
+	resp := new(NumberListScrollResponse)
+	statusCode, err := p.doQuery("NumberListScroll", query, resp)
+	if err != nil {
+		return nil, statusCode, err
+	}
+	return resp, statusCode, nil
+}
+
+func (p *Vms) SelectNumber(req *SelectNumberRequest) (*SelectNumberResponse, int, error) {
+	if req == nil {
+		return nil, 0, errors.New("vms: SelectNumber request is nil")
+	}
+	query := base.ToUrlValues(req)
+	setList(query, "DegradeCityList", req.DegradeCityList)
+	setList(query, "BindNumberList", req.BindNumberList)
+	setList(query, "CandidateNumberList", req.CandidateNumberList)
+	resp := new(SelectNumberResponse)
+	statusCode, err := p.doQuery("SelectNumber", query, resp)
+	if err != nil {
+		return nil, statusCode, err
+	}
+	return resp, statusCode, nil
+}
+
+func (p *Vms) UploadVoiceFile(req *UploadVoiceFileRequest) (*BasicResourceResponse, int, error) {
+	if req == nil {
+		return nil, 0, errors.New("vms: UploadVoiceFile request is nil")
+	}
+	resp := new(BasicResourceResponse)
+	statusCode, err := p.uploadFile("UploadVoiceFile", "voiceFile", req.FileName, req.File, base.CreateMultiPartItemFormField("ReqSourceType", "3"), resp)
+	if err != nil {
+		return nil, statusCode, err
+	}
+	return resp, statusCode, nil
+}
+
+func (p *Vms) UploadQualificationFile(req *UploadQualificationFileRequest) (*UploadQualificationFileResponse, int, error) {
+	if req == nil {
+		return nil, 0, errors.New("vms: UploadQualificationFile request is nil")
+	}
+	if strings.TrimSpace(req.FileType) == "" {
+		return nil, 0, errors.New("vms: file type is empty")
+	}
+	resp := new(UploadQualificationFileResponse)
+	statusCode, err := p.uploadFile("UploadQualificationFile", "file", req.FileName, req.File, base.CreateMultiPartItemFormField("fileType", req.FileType), resp)
+	if err != nil {
+		return nil, statusCode, err
+	}
+	return resp, statusCode, nil
+}
+
+func setList(values url.Values, key string, items []string) {
+	if len(items) == 0 {
+		values.Del(key)
+		return
+	}
+	values.Set(key, strings.Join(items, ","))
+}
+
+func (p *Vms) uploadFile(action, field, filename string, data []byte, param *base.MultiPartItem, resp interface{}) (int, error) {
+	if strings.TrimSpace(filename) == "" || strings.ContainsAny(filename, "\r\n\x00") || len(data) == 0 {
+		return 0, errors.New("vms: invalid file name or empty file")
+	}
+	form := []*base.MultiPartItem{param, base.CreateMultiPartItemFormFile(field, filename, bytes.NewReader(data))}
+	body, status, err := p.Client.CtxMultiPart(context.Background(), action, nil, form)
+	if err != nil {
+		return status, err
+	}
+	return status, json.Unmarshal(body, resp)
+}
+
 func (p *Vms) Handler(api string, req interface{}, resp interface{}) (int, error) {
 	form := base.ToUrlValues(req)
 	respBody, statusCode, err := p.Client.Post(api, nil, form)
@@ -672,10 +812,7 @@ func (p *Vms) Handler(api string, req interface{}, resp interface{}) (int, error
 		}
 	}
 
-	if err := json.Unmarshal(respBody, resp); err != nil {
-		return statusCode, err
-	}
-	return statusCode, nil
+	return statusCode, decodeResponse(api, respBody, resp)
 }
 
 func Handler(api string, req interface{}, resp interface{}, p base.Client) (int, error) {
@@ -703,14 +840,45 @@ func Handler(api string, req interface{}, resp interface{}, p base.Client) (int,
 		}
 	}
 
-	if err := json.Unmarshal(respBody, resp); err != nil {
-		return statusCode, err
+	return statusCode, decodeResponse(api, respBody, resp)
+}
+
+// 只在 SDK 发送请求时补上显式指定的零值，避免影响嵌入请求结构体的自定义 JSON。
+func jsonPayload(req interface{}) interface{} {
+	switch r := req.(type) {
+	case CreateTaskRequest:
+		return jsonPayload(&r)
+	case *CreateTaskRequest:
+		if r == nil || (!r.startSet && !r.finishWhenListEndSet) {
+			return req
+		}
+		payload := struct {
+			*CreateTaskRequest
+			Start             *bool `json:",omitempty"`
+			FinishWhenListEnd *bool `json:",omitempty"`
+		}{CreateTaskRequest: r}
+		if r.startSet || r.Start {
+			payload.Start = &r.Start
+		}
+		if r.finishWhenListEndSet || r.FinishWhenListEnd {
+			payload.FinishWhenListEnd = &r.FinishWhenListEnd
+		}
+		return payload
+	case QueryOpenGetResourceRequest:
+		return jsonPayload(&r)
+	case *QueryOpenGetResourceRequest:
+		if r != nil && r.stateSet {
+			return struct {
+				*QueryOpenGetResourceRequest
+				State int32
+			}{r, r.State}
+		}
 	}
-	return statusCode, nil
+	return req
 }
 
 func HandlerJson(api string, req interface{}, resp interface{}, p base.Client) (int, error) {
-	jsonBody, _ := json.Marshal(req)
+	jsonBody, _ := json.Marshal(jsonPayload(req))
 	respBody, statusCode, err := p.Json(api, nil, string(jsonBody))
 	if err != nil {
 		return statusCode, err
@@ -722,14 +890,11 @@ func HandlerJson(api string, req interface{}, resp interface{}, p base.Client) (
 		}
 	}
 
-	if err := json.Unmarshal(respBody, resp); err != nil {
-		return statusCode, err
-	}
-	return statusCode, nil
+	return statusCode, decodeResponse(api, respBody, resp)
 }
 
 func (p *Vms) doJson(api string, req interface{}, resp interface{}) (int, error) {
-	reqJ, _ := json.Marshal(req)
+	reqJ, _ := json.Marshal(jsonPayload(req))
 	respBody, statusCode, err := p.Client.Json(api, nil, string(reqJ))
 	if err != nil {
 		return statusCode, err
@@ -748,8 +913,44 @@ func (p *Vms) doQuery(api string, query url.Values, resp interface{}) (int, erro
 		return statusCode, err
 	}
 
-	if err := json.Unmarshal(respBody, resp); err != nil {
-		return statusCode, err
+	return statusCode, decodeResponse(api, respBody, resp)
+}
+
+func decodeResponse(api string, data []byte, resp interface{}) error {
+	if info, ok := resp.(*SingleInfoResponse); ok && api == "SingleInfo" {
+		if err := json.Unmarshal(data, info); err != nil || info.Result == nil || info.Result.Resource != "" {
+			return err
+		}
+		// 仅在旧字段缺失时使用 ResourceKey，保留显式空值和 null 的原有行为。
+		var wire struct {
+			Result struct {
+				Resource    json.RawMessage
+				ResourceKey string
+			}
+		}
+		if err := json.Unmarshal(data, &wire); err == nil && wire.Result.Resource == nil {
+			info.Result.Resource = wire.Result.ResourceKey
+		}
+		return nil
 	}
-	return statusCode, nil
+	common, ok := resp.(*CommonResponse)
+	if !ok || common == nil {
+		return json.Unmarshal(data, resp)
+	}
+	common.Result = nil
+	if api != "OpenDeleteResource" {
+		return json.Unmarshal(data, common)
+	}
+	var wire struct {
+		ResponseMetadata *base.ResponseMetadata
+		Result           json.RawMessage
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	common.ResponseMetadata = wire.ResponseMetadata
+	if len(wire.Result) > 0 && wire.Result[0] == '{' {
+		return json.Unmarshal(wire.Result, &common.Result)
+	}
+	return nil
 }

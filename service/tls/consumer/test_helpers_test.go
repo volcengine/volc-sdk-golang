@@ -67,14 +67,14 @@ func (m *mockConsumerClient) ConsumeLogs(req *tls.ConsumeLogsRequest) (*tls.Cons
 	if m.consumeLogsErr != nil {
 		return nil, m.consumeLogsErr
 	}
-	if m.consumeLogsInvalidContent {
+	if m.consumeLogsInvalidContent && req.Original {
 		return &tls.ConsumeLogsResponse{
 			Cursor: "cursor-invalid",
 			Count:  1,
 			Logs: &pb.LogGroupList{
 				LogGroups: []*pb.LogGroup{{Logs: []*pb.Log{{Contents: []*pb.LogContent{{Key: "k", Value: "v"}}}}}},
 			},
-		}, &tls.Error{HTTPCode: 400, Code: tls.ErrInvalidContent, Message: "invalid content"}
+		}, &tls.Error{HTTPCode: -1, Code: tls.ErrInvalidContent, Message: "invalid content"}
 	}
 	c := atomic.AddInt64(&m.cursor, 1)
 	resp := &tls.ConsumeLogsResponse{

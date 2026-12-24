@@ -45,6 +45,7 @@ type Client interface {
 
 	DescribeShards(request *DescribeShardsRequest) (*DescribeShardsResponse, error)
 	ManualShardSplit(ctx context.Context, request *ManualShardSplitRequest) (*ManualShardSplitResponse, error)
+	ManualMergeShard(ctx context.Context, request *ManualMergeShardRequest) (*ManualMergeShardResponse, error)
 
 	CreateRule(request *CreateRuleRequest) (*CreateRuleResponse, error)
 	DeleteRule(request *DeleteRuleRequest) (*CommonResponse, error)

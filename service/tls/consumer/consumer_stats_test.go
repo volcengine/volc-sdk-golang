@@ -271,7 +271,7 @@ func TestConsumerStats_ConfigDefaultOff(t *testing.T) {
 
 // ---------------------------------------------------------------------------
 // Counter-balance integration tests (cover the 3 major findings from the
-// code-quality review: negative counters on ErrInvalidContent, leak on empty
+// code-quality review: counter balance after original fallback, leak on empty
 // LogGroups, leak on shard removal). These drive the real fetchData()/consume()
 // flow with a minimal mock client rather than calling incX() directly.
 // ---------------------------------------------------------------------------
@@ -378,25 +378,24 @@ func TestCounterBalance_NormalFetchConsume(t *testing.T) {
 	}
 }
 
-// TestCounterBalance_ErrInvalidContent: the ErrInvalidContent branch sets
-// currLogGroupList and (after fix) incs held/ready; consume() must dec them
-// back to zero. Before the fix this path never inc'd, so consume() drove the
-// counters negative.
-func TestCounterBalance_ErrInvalidContent(t *testing.T) {
+func TestCounterBalance_OriginalFallback(t *testing.T) {
 	mc := &mockClient{
 		consumeLogsFn: func(req *tls.ConsumeLogsRequest) (*tls.ConsumeLogsResponse, error) {
-			return &tls.ConsumeLogsResponse{Logs: nonEmptyBatch(), Cursor: "cursor-1"},
-				&tls.Error{Code: tls.ErrInvalidContent, Message: "invalid"}
+			if req.Original {
+				return &tls.ConsumeLogsResponse{Logs: nonEmptyBatch(), Cursor: "untrusted"},
+					&tls.Error{HTTPCode: -1, Code: tls.ErrInvalidContent, Message: "invalid"}
+			}
+			return &tls.ConsumeLogsResponse{Logs: nonEmptyBatch(), Cursor: "cursor-1"}, nil
 		},
 	}
 	lc := newCounterTestConsumer(t, mc)
 	c := &consumer{stats: lc.stats}
 
 	if err := lc.fetchData(); err != nil {
-		t.Fatalf("fetchData (ErrInvalidContent): %v", err)
+		t.Fatalf("fetchData (original fallback): %v", err)
 	}
 	if h, r := heldAndReady(c); h != 1 || r != 1 {
-		t.Fatalf("after ErrInvalidContent fetch: held=%d ready=%d, want 1/1", h, r)
+		t.Fatalf("after normal-route fetch: held=%d ready=%d, want 1/1", h, r)
 	}
 
 	lc.setStatus(readyToConsume)

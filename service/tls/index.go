@@ -199,7 +199,8 @@ func (c *LsClient) search(request *SearchLogsRequest, reqHeaders map[string]stri
 		return nil, err
 	}
 
-	rawResponse, err := c.Request(http.MethodPost, PathSearchLogs, nil, c.assembleHeader(request.CommonRequest, reqHeaders), bytesBody)
+	headers := c.assembleMultiTopicHeaders(request.CommonRequest, reqHeaders, len(request.RegionTopics) > 0)
+	rawResponse, err := c.Request(http.MethodPost, PathSearchLogs, nil, headers, bytesBody)
 	if err != nil {
 		return nil, err
 	}

@@ -8,9 +8,11 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 
 	"github.com/gogo/protobuf/proto"
-	"github.com/pierrec/lz4"
+	lz4v4 "github.com/pierrec/lz4/v4"
+	"github.com/volcengine/volc-sdk-golang/internal/pbscratch"
 	"github.com/volcengine/volc-sdk-golang/service/tls/pb"
 )
 
@@ -49,78 +51,127 @@ func CopyIncompressible(src, dst []byte) (int, error) {
 	return di, nil
 }
 
+// lz4CompressorPool reuses the hash-table-backed v4 block compressor. The
+// returned compressed slices are always freshly allocated; pooled compressors
+// never own the output buffer.
+var lz4CompressorPool = sync.Pool{
+	New: func() interface{} {
+		return new(lz4v4.Compressor)
+	},
+}
+
+func compressLZ4Block(src []byte) ([]byte, error) {
+	out := make([]byte, lz4v4.CompressBlockBound(len(src)))
+	c := lz4CompressorPool.Get().(*lz4v4.Compressor)
+	n, err := c.CompressBlock(src, out)
+	lz4CompressorPool.Put(c)
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		n, _ = CopyIncompressible(src, out)
+	}
+	return out[:n], nil
+}
+
+// putLogsPBScratchPools holds one lazy pool per pbscratch tier.
+var putLogsPBScratchPools [pbscratch.BucketCount]sync.Pool
+
+// acquirePutLogsPBScratch returns a buffer sliced to size. When bucket is -1
+// the buffer is an unpooled exact-size allocation and bufPtr is nil.
+func acquirePutLogsPBScratch(size int) ([]byte, int, *[]byte) {
+	index, capacity := pbscratch.Bucket(size)
+	if index < 0 {
+		if size <= 0 {
+			return []byte{}, -1, nil
+		}
+		return make([]byte, size), -1, nil
+	}
+	bufPtr, _ := putLogsPBScratchPools[index].Get().(*[]byte)
+	if bufPtr == nil {
+		buf := make([]byte, capacity)
+		bufPtr = &buf
+	}
+	return (*bufPtr)[:size], index, bufPtr
+}
+
+func releasePutLogsPBScratch(bucket int, bufPtr *[]byte) {
+	if bucket >= 0 && bufPtr != nil {
+		putLogsPBScratchPools[bucket].Put(bufPtr)
+	}
+}
+
 func GetPutLogsBody(compressType string, logGroupList *pb.LogGroupList) ([]byte, int, error) {
+	if logGroupList == nil {
+		return nil, -1, proto.ErrNil
+	}
+
 	var (
 		out       []byte
-		outLen    int
 		rawLength int
+		body      []byte
+		err       error
 	)
 
-	body, err := proto.Marshal(logGroupList)
-	if err != nil {
-		return nil, -1, err
+	isCompressed := compressType == CompressLz4 || compressType == CompressZlib
+
+	if isCompressed {
+		size := logGroupList.Size()
+		if size == 0 {
+			body = []byte{}
+		} else {
+			scratch, bucket, bufPtr := acquirePutLogsPBScratch(size)
+			defer releasePutLogsPBScratch(bucket, bufPtr)
+			n, marshalErr := logGroupList.MarshalToSizedBuffer(scratch)
+			if marshalErr != nil {
+				return nil, -1, marshalErr
+			}
+			body = scratch[size-n : size]
+		}
+	} else {
+		body, err = proto.Marshal(logGroupList)
+		if err != nil {
+			return nil, -1, err
+		}
 	}
 
 	rawLength = len(body)
 
 	switch compressType {
 	case CompressLz4:
-		out = make([]byte, lz4.CompressBlockBound(len(body)))
-		var hashTable [1 << 16]int
-		n, err := lz4.CompressBlock(body, out, hashTable[:])
+		out, err = compressLZ4Block(body)
 		if err != nil {
 			return nil, -1, err
 		}
-		if n == 0 {
-			n, _ = CopyIncompressible(body, out)
-		}
-		outLen = n
-		break
+		return out, rawLength, nil
 	case CompressZlib:
-		out, outLen, err = ZLibCompress(body)
+		out, _, err = ZLibCompress(body)
 		if err != nil {
 			return nil, -1, err
 		}
 		return out, rawLength, nil
 	default:
-		out = body
-		outLen = len(out)
+		return body, rawLength, nil
 	}
-
-	return out[:outLen], rawLength, nil
 }
 
 func GetWebTracksBody(compressType string, request *WebTracksRequest) ([]byte, int, error) {
-	var (
-		out       []byte
-		outLen    int
-		rawLength int
-	)
-
 	body, err := json.Marshal(request)
 	if err != nil {
 		return nil, -1, err
 	}
-	rawLength = len(body)
+	rawLength := len(body)
 
 	switch compressType {
 	case CompressLz4:
-		out = make([]byte, lz4.CompressBlockBound(len(body)))
-		var hashTable [1 << 16]int
-		n, err := lz4.CompressBlock(body, out, hashTable[:])
+		out, err := compressLZ4Block(body)
 		if err != nil {
 			return nil, -1, err
 		}
-		if n == 0 {
-			n, _ = CopyIncompressible(body, out)
-		}
-		outLen = n
+		return out, rawLength, nil
 	default:
-		out = body
-		outLen = len(out)
+		return body, rawLength, nil
 	}
-
-	return out[:outLen], rawLength, nil
 }
 
 func GetLogsFromMap(logTime int64, logMap map[string]string) *pb.Log {

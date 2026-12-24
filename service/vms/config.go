@@ -595,5 +595,61 @@ var (
 				"Version": []string{DefaultVersion},
 			},
 		},
+		"Click2CallCompanyAuth": {
+			Method: http.MethodPost,
+			Path:   "/",
+			Query: url.Values{
+				"Action":  []string{"Click2CallCompanyAuth"},
+				"Version": []string{DefaultVersion},
+			},
+		},
+		"Click2CallNumberAuth": {
+			Method: http.MethodPost,
+			Path:   "/",
+			Query: url.Values{
+				"Action":  []string{"Click2CallNumberAuth"},
+				"Version": []string{DefaultVersion},
+			},
+		},
+		"NumberListScroll": {
+			Method: http.MethodGet,
+			Path:   "/",
+			Query: url.Values{
+				"Action":  []string{"NumberListScroll"},
+				"Version": []string{DefaultVersion},
+			},
+		},
+		"SelectNumber": {
+			Method: http.MethodGet,
+			Path:   "/",
+			Query: url.Values{
+				"Action":  []string{"SelectNumber"},
+				"Version": []string{DefaultVersion},
+			},
+		},
+		"QueryRiskDenyInfo": {
+			Method: http.MethodPost,
+			Path:   "/",
+			Query: url.Values{
+				"Action":  []string{"QueryRiskDenyInfo"},
+				"Version": []string{DefaultVersion},
+			},
+		},
+		"QueryTaskList": {
+			Method: http.MethodPost,
+			Path:   "/",
+			Query: url.Values{
+				"Action":  []string{"QueryTaskList"},
+				"Version": []string{DefaultVersion},
+			},
+		},
+		"UploadVoiceFile": {
+			Method: http.MethodPost,
+			Path:   "/",
+			Query: url.Values{
+				"Action":  []string{"UploadVoiceFile"},
+				"Version": []string{DefaultVersion},
+			},
+		},
 	}
 )

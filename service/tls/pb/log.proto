@@ -42,6 +42,8 @@ message RawLogGroupList
   string CompressType = 3;
   string Cursor = 4;
   bytes Data = 5;
+  int32 LogCount = 6;
+  map<string, string> ExtendFields = 7;
 }
 
 message RawLogGroupListList

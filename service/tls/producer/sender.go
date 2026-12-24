@@ -26,8 +26,10 @@ type Sender struct {
 }
 
 func initSender(client Client, retryQueue *RetryQueue, maxSenderCount int64, logger log.Logger, errorStatusMap map[int]struct{}, producer *producer) *Sender {
+	stopCh := make(chan struct{})
+	retryQueue.stopCh = stopCh
 	sender := &Sender{
-		stopCh:               make(chan struct{}),
+		stopCh:               stopCh,
 		client:               client,
 		retryQueue:           retryQueue,
 		maxSender:            make(chan int, maxSenderCount),
@@ -340,7 +342,10 @@ func (sender *Sender) handleFailure(batch *Batch, err error, senderIdx int, reco
 	if sender.producer != nil {
 		batch.movePayloadTo(sender.producer.memoryLimiter, payloadStageRetry)
 	}
-	sender.retryQueue.addToRetryQueue(batch, sender.logger)
+	if !sender.retryQueue.addToRetryQueue(batch, sender.logger) {
+		sender.FailedCallback(batch, senderIdx)
+		return
+	}
 
 	// stats: retry scheduled — only after actually entering retry queue
 	// (retry queue depth is tracked authoritatively inside RetryQueue)

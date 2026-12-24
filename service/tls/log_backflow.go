@@ -73,6 +73,9 @@ func (c *LsClient) DescribeLogBackFlowTasks(request *DescribeLogBackFlowTasksReq
 	}
 	reqHeaders := map[string]string{"Content-Type": "application/json"}
 	params := map[string]string{}
+	if request.IamProjectName != nil {
+		params["IamProjectName"] = *request.IamProjectName
+	}
 	if request.PageNumber != nil {
 		params["PageNumber"] = strconv.Itoa(*request.PageNumber)
 	}

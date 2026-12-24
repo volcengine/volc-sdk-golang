@@ -79,6 +79,9 @@ func (c *LsClient) DescribeTraceInstances(request *DescribeTraceInstancesRequest
 	if request.IamProjectName != nil {
 		params["IamProjectName"] = *request.IamProjectName
 	}
+	if request.CsAccountChannel != nil {
+		params["CsAccountChannel"] = *request.CsAccountChannel
+	}
 
 	rawResponse, err := c.Request(http.MethodGet, PathDescribeTraceInstances, params, c.assembleHeader(request.CommonRequest, reqHeaders), nil)
 	if err != nil {
@@ -112,7 +115,12 @@ func (c *LsClient) SearchTraces(request *SearchTracesRequest) (*SearchTracesResp
 		"Content-Type": "application/json",
 	}
 
-	bytesBody, err := json.Marshal(request)
+	payload := *request
+	if payload.Query.Limit == nil {
+		limit := 10
+		payload.Query.Limit = &limit
+	}
+	bytesBody, err := json.Marshal(&payload)
 	if err != nil {
 		return nil, err
 	}

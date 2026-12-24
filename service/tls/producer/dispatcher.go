@@ -22,8 +22,9 @@ type BatchKey struct {
 }
 
 type BatchLog struct {
-	Key BatchKey
-	Log *pb.Log
+	Key     BatchKey
+	Log     *pb.Log
+	logTags *sharedLogTags
 	// state is written by the producer before channel send and consumed only by
 	// the dispatcher after receive. The channel handoff is its happens-before
 	// edge. The admission-ready bit is the only post-handoff state write; the
@@ -157,6 +158,7 @@ type Dispatcher struct {
 	stopCh         chan struct{}
 	forceQuitCh    chan struct{}
 	runDoneCh      chan struct{}
+	wakeCh         chan struct{}
 	newLogRecvChan chan *BatchLog
 	retryQueue     *RetryQueue
 	lock           *sync.RWMutex
@@ -169,10 +171,14 @@ type Dispatcher struct {
 }
 
 func initDispatcher(config *Config, sender *Sender, logger log.Logger, threadPool *ThreadPool, producer *producer) *Dispatcher {
-	return &Dispatcher{
+	// Capacity one coalesces concurrent arrivals: a pending signal is enough
+	// for the scheduler to recompute its earliest deadline on the next scan.
+	wakeCh := make(chan struct{}, 1)
+	dispatcher := &Dispatcher{
 		stopCh:         make(chan struct{}),
 		forceQuitCh:    make(chan struct{}),
 		runDoneCh:      make(chan struct{}),
+		wakeCh:         wakeCh,
 		newLogRecvChan: make(chan *BatchLog, config.BatchQueueSize),
 		logGroupData:   make(map[string]*Batch),
 		retryQueue:     sender.retryQueue,
@@ -182,6 +188,49 @@ func initDispatcher(config *Config, sender *Sender, logger log.Logger, threadPoo
 		logger:         logger,
 		threadPool:     threadPool,
 		producer:       producer,
+	}
+	if dispatcher.retryQueue != nil {
+		dispatcher.retryQueue.setWakeCh(wakeCh)
+	}
+	return dispatcher
+}
+
+// notifyWake wakes a scheduler parked in its deadline wait. The send is
+// non-blocking so producers never stall on a scheduler that is already awake.
+func (dispatcher *Dispatcher) notifyWake() {
+	if dispatcher == nil || dispatcher.wakeCh == nil {
+		return
+	}
+	select {
+	case dispatcher.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// drainWake discards the coalesced signal before scanning. wakeCh has
+// capacity one, so a single non-blocking read drains every pending signal;
+// a signal arriving afterwards stays buffered and wakes the deadline wait.
+func (dispatcher *Dispatcher) drainWake() {
+	if dispatcher == nil || dispatcher.wakeCh == nil {
+		return
+	}
+	select {
+	case <-dispatcher.wakeCh:
+	default:
+	}
+}
+
+// stopAndDrainTimer stops a timer and drains its channel following the
+// Go 1.14-safe Stop/drain contract so Reset never observes a stale value.
+func stopAndDrainTimer(timer *time.Timer) {
+	if timer == nil {
+		return
+	}
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
 	}
 }
 
@@ -221,73 +270,112 @@ func (dispatcher *Dispatcher) run(dispatcherWaitGroup *sync.WaitGroup) {
 	}
 }
 
+// checkBatches performs one scan-and-wait iteration with a private timer.
+// It remains directly callable by tests and returns as soon as stopCh or
+// forceQuitCh is closed.
 func (dispatcher *Dispatcher) checkBatches(config *Config) {
-	sleepMs := config.LingerTime
+	var timer *time.Timer
+	defer func() {
+		stopAndDrainTimer(timer)
+	}()
+	dispatcher.checkBatchesWithTimer(config, &timer)
+}
+
+// checkBatchesWithTimer scans aggregate batches and the retry heap, delivers
+// everything due, and waits until the earliest absolute deadline:
+// min(batch.createTime+LingerTime, retry heap top nextRetryMs).
+// Absolute deadlines make time spent blocked on taskChan count toward the
+// next deadline; the wait is recomputed on every scan.
+func (dispatcher *Dispatcher) checkBatchesWithTimer(config *Config, timer **time.Timer) {
+	dispatcher.drainWake()
+
+	var (
+		earliestBatchDue time.Time
+		sentFromLogGroup bool
+	)
 
 	dispatcher.lock.Lock()
-	mapCount := len(dispatcher.logGroupData)
+	now := time.Now()
 	for key, batch := range dispatcher.logGroupData {
-		timeInterval := time.Since(batch.createTime)
-		if timeInterval >= config.LingerTime {
+		due := batch.createTime.Add(config.LingerTime)
+		if !due.After(now) {
 			level.Debug(dispatcher.logger).Log("msg", "mover goroutine execute sent producerBatch to Sender")
 			if !dispatcher.innerSendToServer(key, batch) {
 				dispatcher.lock.Unlock()
 				return
 			}
-		} else {
-			if sleepMs > timeInterval {
-				sleepMs = timeInterval
-			}
+			sentFromLogGroup = true
+			continue
+		}
+		if earliestBatchDue.IsZero() || due.Before(earliestBatchDue) {
+			earliestBatchDue = due
 		}
 	}
 	dispatcher.lock.Unlock()
 
-	if mapCount == 0 {
-		level.Debug(dispatcher.logger).Log("msg", "No data time in map waiting for user configured RemainMs parameter values")
-		sleepMs = config.LingerTime
-	}
-
-	retryProducerBatchList := dispatcher.retryQueue.getRetryBatch(false)
-	if retryProducerBatchList == nil {
-		// If there is nothing to send in the retry queue, just wait for the minimum time that was given to me last time.
-		for sleepMs > 0 {
-			if !dispatcher.sleepWithCancel(sleepMs) {
-				return
-			}
-			sleepMs = 0
-		}
-	} else {
-		for i, producerBatch := range retryProducerBatchList {
+	retryNow := time.Now()
+	dueRetries, nextRetryDue, hasPendingRetry := dispatcher.retryQueue.popDueAndPeekNext(retryNow)
+	if len(dueRetries) > 0 {
+		for i, producerBatch := range dueRetries {
 			if dispatcher.sendToThreadPool(producerBatch) {
 				continue
 			}
 			// Force-quit: sendToThreadPool returned false. Every remaining
-			// retry batch must go through the centralized drop helper so
-			// callbacks are unwound and terminal dropped batches are counted.
+			// popped retry batch must go through the centralized drop helper
+			// so callbacks are unwound and terminal dropped batches are counted.
 			if dispatcher.producer != nil {
-				for _, batch := range retryProducerBatchList[i:] {
+				for _, batch := range dueRetries[i:] {
 					dispatcher.producer.dropBatchStats(batch)
 					dispatcher.producer.releaseBatchResources(batch)
 				}
 			}
 			return
 		}
+		// Due retries were handed off; rescans immediately so a batch that
+		// expired during the blocking handoff is picked up without waiting.
+		return
 	}
-}
 
-func (dispatcher *Dispatcher) sleepWithCancel(duration time.Duration) bool {
-	if duration <= 0 {
-		return true
+	hasPendingBatch := !earliestBatchDue.IsZero()
+	if !hasPendingBatch && !hasPendingRetry {
+		if sentFromLogGroup {
+			// Rescan to catch work that became due while the handoff blocked.
+			return
+		}
+		// Idle: wait for a new aggregate batch, an earlier retry, or shutdown.
+		select {
+		case <-dispatcher.stopCh:
+		case <-dispatcher.forceQuitCh:
+		case <-dispatcher.wakeCh:
+		}
+		return
 	}
-	timer := time.NewTimer(duration)
-	defer timer.Stop()
+
+	// Earliest absolute deadline across the aggregate map and retry heap.
+	nextDue := earliestBatchDue
+	if hasPendingRetry && (!hasPendingBatch || nextRetryDue.Before(nextDue)) {
+		nextDue = nextRetryDue
+	}
+	minWait := time.Until(nextDue)
+	if minWait <= 0 {
+		// Deadline already passed during the scan/handoff; rescan immediately.
+		return
+	}
+
+	if *timer == nil {
+		*timer = time.NewTimer(minWait)
+	} else {
+		(*timer).Reset(minWait)
+	}
+
 	select {
 	case <-dispatcher.stopCh:
-		return false
+		stopAndDrainTimer(*timer)
 	case <-dispatcher.forceQuitCh:
-		return false
-	case <-timer.C:
-		return true
+		stopAndDrainTimer(*timer)
+	case <-dispatcher.wakeCh:
+		stopAndDrainTimer(*timer)
+	case <-(*timer).C:
 	}
 }
 
@@ -304,6 +392,13 @@ func (dispatcher *Dispatcher) checkBatchTime(dispatcherWaitGroup *sync.WaitGroup
 		}()
 	}
 
+	// Reuse one timer for the lifetime of the scheduler to avoid allocating a
+	// timer per scan; Reset is paired with the stop/drain helper on wakes.
+	var timer *time.Timer
+	defer func() {
+		stopAndDrainTimer(timer)
+	}()
+
 	for {
 		select {
 		case <-dispatcher.stopCh:
@@ -317,7 +412,7 @@ func (dispatcher *Dispatcher) checkBatchTime(dispatcherWaitGroup *sync.WaitGroup
 		case <-dispatcher.forceQuitCh:
 			return
 		default:
-			dispatcher.checkBatches(config)
+			dispatcher.checkBatchesWithTimer(config, &timer)
 		}
 	}
 }
@@ -433,8 +528,6 @@ func (dispatcher *Dispatcher) handleLogs(batchLog *BatchLog) {
 	if generation := batchLog.metricsGeneration(); generation != 0 {
 		key += delimiter + uitoa(uint64(generation))
 	}
-	EnsureLogTime(batchLog.Log, dispatcher.producerConfig.EnableNanosecond)
-
 	dispatcher.lock.Lock()
 	defer dispatcher.lock.Unlock()
 	producerBatch := dispatcher.getOrCreateProducerBatch(batchLog, key)
@@ -442,7 +535,7 @@ func (dispatcher *Dispatcher) handleLogs(batchLog *BatchLog) {
 	reservedBytes := batchLog.reservedMemoryBytes()
 	addSuccess, deltaBytes, newGroup := producerBatch.tryAddLog(batchLog, batchLog.Key.CallBackFun)
 	if addSuccess {
-		dispatcher.producer.memoryLimiter.movePayload(payloadStageIngress, payloadStageAggregate, reservedBytes)
+		dispatcher.transferBatchLogPayload(batchLog, reservedBytes, newGroup)
 		dispatcher.producer.addProducerLogGroupSize(deltaBytes)
 		// stats: count accepted groups when a new LogGroup is created;
 		// track aggregate group gauge. accepted_logs and callbacks_pending
@@ -468,16 +561,20 @@ func (dispatcher *Dispatcher) handleLogs(batchLog *BatchLog) {
 		return
 	}
 	newBatch := newProducerBatch(batchLog, dispatcher.producerConfig)
+	wasEmpty := len(dispatcher.logGroupData) == 0
 	dispatcher.logGroupData[key] = newBatch
 	// stats: new batch enters aggregate map
 	if dispatcher.producer.batchLogStatsTracked(batchLog) {
 		dispatcher.producer.stats.incAggregateBatches()
 	}
+	if wasEmpty {
+		dispatcher.notifyWake()
+	}
 	statsTracked = dispatcher.producer.batchLogStatsTracked(batchLog)
 	reservedBytes = batchLog.reservedMemoryBytes()
 	addSuccess, deltaBytes, newGroup = newBatch.tryAddLog(batchLog, batchLog.Key.CallBackFun)
 	if addSuccess {
-		dispatcher.producer.memoryLimiter.movePayload(payloadStageIngress, payloadStageAggregate, reservedBytes)
+		dispatcher.transferBatchLogPayload(batchLog, reservedBytes, newGroup)
 		dispatcher.producer.addProducerLogGroupSize(deltaBytes)
 		// stats: count accepted groups when a new LogGroup is created;
 		// track aggregate group gauge. callbacks_pending is counted at ingress.
@@ -499,15 +596,34 @@ func (dispatcher *Dispatcher) handleLogs(batchLog *BatchLog) {
 	}
 }
 
+func (dispatcher *Dispatcher) transferBatchLogPayload(batchLog *BatchLog, reservedBytes int64, newGroup bool) {
+	limiter := dispatcher.producer.memoryLimiter
+	limiter.movePayload(payloadStageIngress, payloadStageAggregate, reservedBytes)
+	if tags := batchLog.logTags; tags != nil && reservedBytes > 0 {
+		target := payloadStageUnowned
+		if newGroup {
+			target = payloadStageAggregate
+		}
+		tags.moveReference(limiter, payloadStageIngress, target)
+	}
+	batchLog.logTags = nil
+}
+
 func (dispatcher *Dispatcher) getOrCreateProducerBatch(batchLog *BatchLog, key string) *Batch {
 	if producerBatch, ok := dispatcher.logGroupData[key]; ok && producerBatch != nil {
 		return producerBatch
 	}
 	newBatch := newProducerBatch(batchLog, dispatcher.producerConfig)
+	wasEmpty := len(dispatcher.logGroupData) == 0
 	dispatcher.logGroupData[key] = newBatch
 	// stats: new batch enters aggregate map
 	if dispatcher.producer != nil && dispatcher.producer.batchLogStatsTracked(batchLog) {
 		dispatcher.producer.stats.incAggregateBatches()
+	}
+	// An empty map means the scheduler may be parked in its idle wait (or a
+	// retry-only long deadline); the fresh batch sets the earliest deadline.
+	if wasEmpty {
+		dispatcher.notifyWake()
 	}
 	return newBatch
 }

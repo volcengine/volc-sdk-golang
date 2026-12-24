@@ -1,6 +1,7 @@
 package consumer
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"sync"
@@ -20,6 +21,7 @@ import (
 func newRunTestConsumer(t *testing.T, withStats bool) *logConsumer {
 	t.Helper()
 	lc := &logConsumer{
+		ctx:        context.Background(),
 		wg:         &sync.WaitGroup{},
 		logger:     log.NewNopLogger(),
 		statusLock: &sync.RWMutex{},
@@ -174,6 +176,7 @@ func TestRun_LaunchesWorkerAndCompletes(t *testing.T) {
 	lc.conf = GetDefaultConsumerConfig()
 	lc.conf.ProjectID = "p"
 	lc.conf.ConsumerGroupName = "g"
+	lc.checkpoint = newCheckpointManager(lc.logger, lc.conf, lc.client, nil, lc.stats)
 	lc.status = pending
 
 	lc.run()

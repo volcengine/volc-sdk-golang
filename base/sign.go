@@ -14,9 +14,20 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/volcengine/volc-sdk-golang/internal/signbody"
 )
 
 func (c Credentials) Sign(request *http.Request) *http.Request {
+	var body []byte
+	bodyHash := ""
+	if precomputedBody, ok := request.Body.(*signbody.Body); ok && precomputedBody.SHA256 != "" {
+		bodyHash = precomputedBody.SHA256
+		request.Body = precomputedBody.ReadCloser
+	} else {
+		body = readAndReplaceBody(request)
+	}
+
 	query := request.URL.Query()
 	request.URL.RawQuery = query.Encode()
 
@@ -25,7 +36,7 @@ func (c Credentials) Sign(request *http.Request) *http.Request {
 	}
 	requestParam := RequestParam{
 		IsSignUrl: false,
-		Body:      readAndReplaceBody(request),
+		Body:      body,
 		Host:      request.Host,
 		Path:      request.URL.Path,
 		Method:    request.Method,
@@ -33,7 +44,7 @@ func (c Credentials) Sign(request *http.Request) *http.Request {
 		QueryList: query,
 		Headers:   request.Header,
 	}
-	signRequest := GetSignRequest(requestParam, c)
+	signRequest := getSignRequest(requestParam, c, bodyHash)
 
 	request.Header.Set("Host", signRequest.Host)
 	request.Header.Set("Content-Type", signRequest.ContentType)
@@ -75,6 +86,10 @@ func (c Credentials) SignUrl(request *http.Request) string {
 }
 
 func GetSignRequest(requestParam RequestParam, credentials Credentials) SignRequest {
+	return getSignRequest(requestParam, credentials, "")
+}
+
+func getSignRequest(requestParam RequestParam, credentials Credentials, bodyHash string) SignRequest {
 	formatDate := appointTimestampV4(requestParam.Date)
 	meta := getMetaData(credentials, tsDateV4(formatDate))
 
@@ -84,7 +99,6 @@ func GetSignRequest(requestParam RequestParam, credentials Credentials) SignRequ
 		XDate:          formatDate,
 		XSecurityToken: credentials.SessionToken,
 	}
-	var bodyHash string
 	if requestParam.IsSignUrl {
 		for k, v := range requestParam.QueryList {
 			requestSignMap[k] = v
@@ -119,9 +133,7 @@ func GetSignRequest(requestParam RequestParam, credentials Credentials) SignRequ
 		}
 		requestSignMap["X-Date"], requestSignMap["Host"], requestSignMap["Content-Type"] = []string{formatDate}, []string{requestParam.Host}, []string{signRequest.ContentType}
 
-		if len(requestParam.Body) == 0 {
-			bodyHash = hashSHA256([]byte{})
-		} else {
+		if bodyHash == "" {
 			bodyHash = hashSHA256(requestParam.Body)
 		}
 		requestSignMap["X-Content-Sha256"] = []string{bodyHash}

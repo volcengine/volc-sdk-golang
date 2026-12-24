@@ -238,7 +238,8 @@ func (c *LsClient) DescribeTopics(request *DescribeTopicsRequest) (r *DescribeTo
 	body := map[string]string{}
 	bytesBody, err := json.Marshal(body)
 
-	rawResponse, err := c.Request(http.MethodGet, PathDescribeTopics, params, c.assembleHeader(request.CommonRequest, reqHeaders), bytesBody)
+	headers := c.assembleMultiTopicHeaders(request.CommonRequest, reqHeaders, request.Region != "" || request.Cursor != "")
+	rawResponse, err := c.Request(http.MethodGet, PathDescribeTopics, params, headers, bytesBody)
 	if err != nil {
 		return nil, err
 	}

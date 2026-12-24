@@ -190,9 +190,19 @@ func ToUrlValues(i interface{}) (values url.Values) {
 	typ := iVal.Type()
 	for i := 0; i < iVal.NumField(); i++ {
 		f := iVal.Field(i)
-		// You ca use tags here...
-		// tag := typ.Field(i).Tag.Get("tagname")
-		// Convert each type into a string for the url.Values string map
+		field := typ.Field(i)
+		// Only tagged fields opt in. Untagged pointers historically encode as empty strings.
+		switch field.Tag.Get("volcform") {
+		case "-":
+			continue
+		case "optional":
+			if f.Kind() == reflect.Ptr {
+				if f.IsNil() {
+					continue
+				}
+				f = f.Elem()
+			}
+		}
 		var v string
 		switch f.Interface().(type) {
 		case int, int8, int16, int32, int64:
@@ -213,7 +223,7 @@ func ToUrlValues(i interface{}) (values url.Values) {
 			}
 			v = f.String()
 		}
-		values.Set(typ.Field(i).Name, v)
+		values.Set(field.Name, v)
 	}
 	return
 }

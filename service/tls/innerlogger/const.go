@@ -10,7 +10,7 @@ const (
 )
 
 const (
-	LogLevelDebug = 0
+	LogLevelDebug = iota
 	LogLevelInfo
 	LogLevelWarn
 	LogLevelError

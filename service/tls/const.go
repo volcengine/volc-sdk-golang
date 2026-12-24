@@ -36,6 +36,7 @@ const (
 
 	PathDescribeShards   = "/DescribeShards"
 	PathManualSplitShard = "/ManualShardSplit"
+	PathManualMergeShard = "/ManualMergeShard"
 
 	PathPutLogs             = "/PutLogs"
 	PathDescribeCursor      = "/DescribeCursor"
@@ -171,9 +172,10 @@ const (
 	PathDescribeScheduleSqlTasks = "/DescribeScheduleSqlTasks"
 	PathModifyScheduleSqlTask    = "/ModifyScheduleSqlTask"
 
-	HeaderAPIVersion = "x-tls-apiversion"
-	APIVersion2      = "0.2.0"
-	APIVersion3      = "0.3.0"
+	HeaderAPIVersion   = "x-tls-apiversion"
+	IsMultiTopicSearch = "X-Tls-IsMultiTopicSearch"
+	APIVersion2        = "0.2.0"
+	APIVersion3        = "0.3.0"
 
 	PathDeleteTraceInstance    = "/DeleteTraceInstance"
 	PathDescribeTraceInstance  = "/DescribeTraceInstance"

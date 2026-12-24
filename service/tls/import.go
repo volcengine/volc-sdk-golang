@@ -76,6 +76,9 @@ func (c *LsClient) DeleteImportTask(request *DeleteImportTaskRequest) (r *Delete
 }
 
 func (c *LsClient) ModifyImportTask(request *ModifyImportTaskRequest) (r *ModifyImportTaskResponse, err error) {
+	if request.ImportSourceInfo != nil && request.ImportSourceInfo.EsSourceInfo != nil {
+		return nil, NewClientError(fmt.Errorf("EsSourceInfo is only supported when creating or reading an import task"))
+	}
 	reqHeaders := map[string]string{
 		"Content-Type": "application/json",
 	}

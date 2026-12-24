@@ -25,6 +25,7 @@ type Batch struct {
 	lock                       sync.RWMutex
 	logGroupList               *pb.LogGroupList
 	logGroupSizes              []int
+	logGroupTagReservations    []*sharedLogTags
 	logCount                   int
 	minLogTime                 int64
 	maxLogTime                 int64
@@ -110,15 +111,11 @@ func (batch *Batch) tryAddLog(batchLog *BatchLog, callBack CallBack) (bool, int6
 	batch.lock.Lock()
 	defer batch.lock.Unlock()
 
-	group, groupSize, newGroup := batch.getOrCreateTailGroup(batchLog.Key.Source, batchLog.Key.FileName, batchLog.Key.ContextFlow)
-	if !newGroup && len(group.Logs) >= MaxLogGroupCount {
-		group = nil
+	var logTags []*pb.LogTag
+	if batchLog.logTags != nil {
+		logTags = batchLog.logTags.values
 	}
-	if group == nil {
-		group = batch.newGroup(batchLog.Key.Source, batchLog.Key.FileName, batchLog.Key.ContextFlow)
-		groupSize = group.Size()
-		newGroup = true
-	}
+	group, groupSize, newGroup := batch.getOrCreateTailGroup(batchLog.Key, logTags)
 
 	logMsgSize := batchLog.size()
 	logFieldSize := sizeOfBytesField(logMsgSize)
@@ -182,6 +179,9 @@ func (batch *Batch) tryAddLog(batchLog *BatchLog, callBack CallBack) (bool, int6
 	reservedBytes := batchLog.reservedMemoryBytes()
 	if reservedBytes > 0 && !batch.reservationReleased {
 		batch.reservedBytes += reservedBytes
+		if newGroup && batchLog.logTags != nil {
+			batch.logGroupTagReservations = append(batch.logGroupTagReservations, batchLog.logTags)
+		}
 	}
 	if batchLog.hasCircuitPermit() {
 		batch.circuitPermitCount++
@@ -222,11 +222,16 @@ func (batch *Batch) releaseReservedBytes(limiter *memoryLimiter) {
 	}
 	reservedBytes := batch.reservedBytes
 	stage := batch.memoryStage
+	logGroupTags := batch.logGroupTagReservations
+	batch.logGroupTagReservations = nil
 	batch.reservedBytes = 0
 	batch.reservationReleased = true
 	batch.lock.Unlock()
 
 	if limiter != nil {
+		for _, tags := range logGroupTags {
+			tags.moveReference(limiter, stage, payloadStageUnowned)
+		}
 		limiter.releasePayloadFrom(stage, reservedBytes)
 	}
 }
@@ -241,6 +246,9 @@ func (batch *Batch) movePayloadTo(limiter *memoryLimiter, target payloadMemorySt
 		return
 	}
 	limiter.movePayload(batch.memoryStage, target, batch.reservedBytes)
+	for _, tags := range batch.logGroupTagReservations {
+		tags.moveReference(limiter, batch.memoryStage, target)
+	}
 	batch.memoryStage = target
 }
 
@@ -301,26 +309,38 @@ func parseHash(inputHash string) *string {
 	return &inputHash
 }
 
-func (batch *Batch) newGroup(source, fileName, contextFlow string) *pb.LogGroup {
+func newLogGroup(key BatchKey, logTags []*pb.LogTag) *pb.LogGroup {
 	return &pb.LogGroup{
-		Logs:        []*pb.Log{},
-		Source:      source,
-		FileName:    fileName,
-		ContextFlow: contextFlow,
+		Source:      key.Source,
+		FileName:    key.FileName,
+		ContextFlow: key.ContextFlow,
+		LogTags:     logTags,
 	}
 }
 
-func (batch *Batch) getOrCreateTailGroup(source, fileName, contextFlow string) (*pb.LogGroup, int, bool) {
-	if len(batch.logGroupList.LogGroups) == 0 {
-		group := batch.newGroup(source, fileName, contextFlow)
-		return group, group.Size(), true
+func (batch *Batch) getOrCreateTailGroup(key BatchKey, logTags []*pb.LogTag) (*pb.LogGroup, int, bool) {
+	if n := len(batch.logGroupList.LogGroups); n > 0 {
+		lastGroup := batch.logGroupList.LogGroups[n-1]
+		if len(lastGroup.Logs) < MaxLogGroupCount && lastGroup.Source == key.Source &&
+			lastGroup.FileName == key.FileName && lastGroup.ContextFlow == key.ContextFlow &&
+			equalLogTags(lastGroup.LogTags, logTags) {
+			return lastGroup, batch.logGroupSizes[n-1], false
+		}
 	}
-	lastGroup := batch.logGroupList.LogGroups[len(batch.logGroupList.LogGroups)-1]
-	if lastGroup.Source == source && lastGroup.FileName == fileName && lastGroup.ContextFlow == contextFlow {
-		return lastGroup, batch.logGroupSizes[len(batch.logGroupSizes)-1], false
-	}
-	group := batch.newGroup(source, fileName, contextFlow)
+	group := newLogGroup(key, logTags)
 	return group, group.Size(), true
+}
+
+func equalLogTags(left, right []*pb.LogTag) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for i, tag := range left {
+		if *tag != *right[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func sizeOfBytesField(payloadSize int) int {

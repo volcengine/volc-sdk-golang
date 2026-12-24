@@ -1,10 +1,13 @@
 package producer
 
 import (
+	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/pierrec/lz4"
+	lz4v4 "github.com/pierrec/lz4/v4"
+	"github.com/volcengine/volc-sdk-golang/internal/pbscratch"
+	"github.com/volcengine/volc-sdk-golang/service/tls/pb"
 )
 
 const memoryAcquirePollInterval = 100 * time.Millisecond
@@ -17,6 +20,45 @@ const (
 	payloadStageSend
 	payloadStageRetry
 )
+
+const payloadStageUnowned payloadMemoryStage = -1
+
+type sharedLogTags struct {
+	input     []*pb.LogTag // used by the SendLogs caller until it returns
+	wireBytes int
+
+	mu         sync.Mutex
+	values     []*pb.LogTag // immutable while a queue or batch reference exists
+	references [payloadStageRetry + 1]int
+	owner      payloadMemoryStage
+}
+
+func (tags *sharedLogTags) moveReference(limiter *memoryLimiter, from, to payloadMemoryStage) {
+	tags.mu.Lock()
+	defer tags.mu.Unlock()
+	if from != payloadStageUnowned {
+		if tags.references[from] == 0 {
+			panic("producer: log tags have no reference to transfer")
+		}
+		tags.references[from]--
+	}
+	if to != payloadStageUnowned {
+		tags.references[to]++
+	}
+
+	// The earliest stage retaining the shared copy accounts for it in the
+	// memory breakdown until the final reference is released.
+	for stage, count := range tags.references {
+		if count != 0 {
+			owner := payloadMemoryStage(stage)
+			limiter.movePayload(tags.owner, owner, int64(tags.wireBytes))
+			tags.owner = owner
+			return
+		}
+	}
+	tags.values = nil
+	limiter.releasePayloadFrom(tags.owner, int64(tags.wireBytes))
+}
 
 type memoryLimiter struct {
 	limit             int64
@@ -47,16 +89,7 @@ func newMemoryLimiter(limit, payloadLimit int64) *memoryLimiter {
 }
 
 func (limiter *memoryLimiter) acquirePayloadOutcome(bytes int64, timeout time.Duration) (bool, bool, error) {
-	if limiter == nil {
-		return false, false, nil
-	}
-	rejected, err := limiter.acquire(bytes, limiter.payloadLimit, timeout, nil)
-	observed := limiter.recordRejected(rejected, &limiter.payloadRejected)
-	if err == nil && bytes > 0 && limiter.metricsEnabled() {
-		atomic.AddInt64(&limiter.payloadUsed, bytes)
-		atomic.AddInt64(&limiter.ingressUsed, bytes)
-	}
-	return rejected, observed, err
+	return limiter.acquirePayloadWithCancelOutcome(bytes, timeout, nil)
 }
 
 // acquirePayloadWithCancelOutcome preserves whether a failure was caused by
@@ -68,11 +101,53 @@ func (limiter *memoryLimiter) acquirePayloadWithCancelOutcome(bytes int64, timeo
 	}
 	rejected, err := limiter.acquire(bytes, limiter.payloadLimit, timeout, done)
 	observed := limiter.recordRejected(rejected, &limiter.payloadRejected)
-	if err == nil && bytes > 0 && limiter.metricsEnabled() {
+	if err == nil {
+		limiter.recordPayloadAcquired(bytes)
+	}
+	return rejected, observed, err
+}
+
+func (limiter *memoryLimiter) recordPayloadAcquired(bytes int64) {
+	if bytes > 0 && limiter.metricsEnabled() {
 		atomic.AddInt64(&limiter.payloadUsed, bytes)
 		atomic.AddInt64(&limiter.ingressUsed, bytes)
 	}
-	return rejected, observed, err
+}
+
+func (limiter *memoryLimiter) acquireTaggedPayload(logBytes int64, tags *sharedLogTags, timeout time.Duration, done <-chan struct{}) (bool, bool, error) {
+	tagBytes := int64(tags.wireBytes)
+	if logBytes+tagBytes > limiter.payloadLimit {
+		return true, limiter.recordRejected(true, &limiter.payloadRejected), ErrMemoryTimeout
+	}
+	rejected, err := limiter.acquireAvailable(timeout, done, func() bool {
+		tags.mu.Lock()
+		defer tags.mu.Unlock()
+		// A blocked call holds no reference. Reuse the copy only while a
+		// queued or batched log still keeps it alive.
+		firstReference := tags.values == nil
+		reserved := logBytes
+		if firstReference {
+			reserved += tagBytes
+		}
+		if !limiter.tryAcquire(reserved, limiter.payloadLimit) {
+			return false
+		}
+		limiter.recordPayloadAcquired(reserved)
+		if firstReference {
+			tags.values = make([]*pb.LogTag, len(tags.input))
+			values := make([]pb.LogTag, len(tags.input))
+			for i, tag := range tags.input {
+				values[i] = *tag
+				tags.values[i] = &values[i]
+			}
+		} else {
+			limiter.movePayload(tags.owner, payloadStageIngress, tagBytes)
+		}
+		tags.owner = payloadStageIngress
+		tags.references[payloadStageIngress]++
+		return true
+	})
+	return rejected, limiter.recordRejected(rejected, &limiter.payloadRejected), err
 }
 
 func (limiter *memoryLimiter) acquireTemporaryWithCancel(bytes int64, timeout time.Duration, done <-chan struct{}) error {
@@ -97,11 +172,17 @@ func (limiter *memoryLimiter) acquire(bytes, capBytes int64, timeout time.Durati
 	if bytes > capBytes {
 		return true, ErrMemoryTimeout
 	}
+	return limiter.acquireAvailable(timeout, done, func() bool {
+		return limiter.tryAcquire(bytes, capBytes)
+	})
+}
+
+func (limiter *memoryLimiter) acquireAvailable(timeout time.Duration, done <-chan struct{}, tryAcquire func() bool) (bool, error) {
 	if timeout == 0 {
 		if isMemoryAcquireDone(done) {
 			return false, ErrMemoryTimeout
 		}
-		if limiter.tryAcquire(bytes, capBytes) {
+		if tryAcquire() {
 			return false, nil
 		}
 		return true, ErrMemoryTimeout
@@ -116,12 +197,12 @@ func (limiter *memoryLimiter) acquire(bytes, capBytes int64, timeout time.Durati
 		if isMemoryAcquireDone(done) {
 			return false, ErrMemoryTimeout
 		}
-		if limiter.tryAcquire(bytes, capBytes) {
+		if tryAcquire() {
 			return false, nil
 		}
 
 		notifyCh := limiter.notifier.beginWait()
-		if limiter.tryAcquire(bytes, capBytes) {
+		if tryAcquire() {
 			limiter.notifier.endWait()
 			return false, nil
 		}
@@ -384,34 +465,45 @@ func estimateBatchLogReservationBytes(batchLog *BatchLog, logSize int64) int64 {
 	if batchLog == nil || batchLog.Log == nil {
 		return 0
 	}
+	return int64(sizeOfBytesField(batchLogGroupSize(batchLog, logSize)))
+}
+
+func batchLogGroupSize(batchLog *BatchLog, logSize int64) int {
 	if logSize <= 0 || logSize > int64(intMax) {
 		logSize = int64(batchLog.size())
 	}
-	groupSize := sizeOfBytesField(int(logSize))
-	groupSize += sizeOfStringField(batchLog.Key.Source)
-	groupSize += sizeOfStringField(batchLog.Key.FileName)
-	groupSize += sizeOfStringField(batchLog.Key.ContextFlow)
-	return int64(sizeOfBytesField(groupSize))
+	group := newLogGroup(batchLog.Key, nil)
+	return group.Size() + sizeOfBytesField(int(logSize))
 }
 
-func sizeOfStringField(value string) int {
-	if value == "" {
-		return 0
-	}
-	return sizeOfBytesField(len(value))
-}
-
+// estimatePutLogsBufferBytes reserves the full transient footprint of one
+// PutLogs encoding: the PB marshaling scratch at its real borrowed bucket
+// capacity (not the raw length) plus the worst-case LZ4 block output bound.
+// It is the single budgeting counterpart of acquirePutLogsPBScratch and
+// compressLZ4Block.
 func estimatePutLogsBufferBytes(rawSize int64) int64 {
 	if rawSize <= 0 {
 		return 0
 	}
 	if rawSize > int64(intMax) {
+		// Such sizes cannot enter the int-based tier rule or lz4 bound. Keep
+		// the historical overflow-safe conservative estimate.
 		if rawSize > int64Max/2 {
 			return int64Max
 		}
 		return rawSize * 2
 	}
-	return rawSize + int64(lz4.CompressBlockBound(int(rawSize)))
+	scratchCap := int64(pbscratch.Capacity(int(rawSize)))
+	compressBound := int64(lz4v4.CompressBlockBound(int(rawSize)))
+	if compressBound <= 0 {
+		// The int-returning bound wraps negative on 32-bit platforms near
+		// the int ceiling; evaluate the same worst-case formula in int64.
+		compressBound = rawSize + rawSize/255 + 16
+	}
+	if scratchCap > int64Max-compressBound {
+		return int64Max
+	}
+	return scratchCap + compressBound
 }
 
 func defaultProducerMemoryBytes(totalSize int64) int64 {

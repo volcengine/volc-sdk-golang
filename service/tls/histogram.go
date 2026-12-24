@@ -61,7 +61,8 @@ func (c *LsClient) DescribeHistogramV1(request *DescribeHistogramV1Request) (r *
 		return nil, err
 	}
 
-	rawResponse, err := c.Request(http.MethodPost, PathDescribeHistogramV1, nil, c.assembleHeader(request.CommonRequest, reqHeaders), bytesBody)
+	headers := c.assembleMultiTopicHeaders(request.CommonRequest, reqHeaders, len(request.RegionTopics) > 0)
+	rawResponse, err := c.Request(http.MethodPost, PathDescribeHistogramV1, nil, headers, bytesBody)
 	if err != nil {
 		return nil, err
 	}

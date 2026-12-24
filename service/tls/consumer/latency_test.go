@@ -3,6 +3,7 @@ package consumer
 import (
 	"context"
 	"encoding/json"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -312,9 +313,9 @@ func TestCheckpointCallCountScalesWithModifyCheckPoint(t *testing.T) {
 func TestCheckpointCallCountMultipleShards(t *testing.T) {
 	c, _ := newLatencyConsumer(t, MetricsLevelDetailed)
 	// Add multiple checkpoints (simulate multiple shards)
-	c.checkpoint.addCheckpoint(&checkpointInfo{shardInfo: &tls.ConsumeShard{TopicID: "t", ShardID: 0}, checkpoint: "c0"})
-	c.checkpoint.addCheckpoint(&checkpointInfo{shardInfo: &tls.ConsumeShard{TopicID: "t", ShardID: 1}, checkpoint: "c1"})
-	c.checkpoint.addCheckpoint(&checkpointInfo{shardInfo: &tls.ConsumeShard{TopicID: "t", ShardID: 2}, checkpoint: "c2"})
+	c.checkpoint.addCheckpoint(&logConsumer{shard: &tls.ConsumeShard{TopicID: "t", ShardID: 0}}, "c0")
+	c.checkpoint.addCheckpoint(&logConsumer{shard: &tls.ConsumeShard{TopicID: "t", ShardID: 1}}, "c1")
+	c.checkpoint.addCheckpoint(&logConsumer{shard: &tls.ConsumeShard{TopicID: "t", ShardID: 2}}, "c2")
 
 	c.checkpoint.uploadCheckpoint()
 
@@ -361,19 +362,24 @@ func TestFetchCallCountedOnEmptyResponse(t *testing.T) {
 	}
 }
 
-func TestDispatchDelayCountedOnErrInvalidContent(t *testing.T) {
+func TestDispatchDelayCountedOnOriginalFallback(t *testing.T) {
 	c, mc := newLatencyConsumer(t, MetricsLevelDetailed)
 	mc.consumeLogsInvalidContent = true
 	lc := newWorker(t, c)
-	lc.fetchData() // returns ErrInvalidContent but sets currLogGroupList
-	lc.consume()   // should still dispatch and count
+	if err := lc.fetchData(); err != nil {
+		t.Fatalf("fallback did not fetch a valid batch: %v", err)
+	}
+	lc.consume()
 
 	st := c.collectMeasurements()
+	if *st.FetchCalls != 2 || *st.FetchFailures != 1 || st.FetchCallDurationMs.Count != 2 {
+		t.Fatalf("fetch calls=%d failures=%d samples=%d, want 2/1/2", *st.FetchCalls, *st.FetchFailures, st.FetchCallDurationMs.Count)
+	}
 	if st.DispatchDelayMs.Count != 1 {
-		t.Errorf("dispatch count=%d, want 1 (ErrInvalidContent path must still dispatch)", st.DispatchDelayMs.Count)
+		t.Errorf("dispatch count=%d, want 1 (dispatch only the normal response)", st.DispatchDelayMs.Count)
 	}
 	if st.ProcessDurationMs.Count != 1 {
-		t.Errorf("process count=%d, want 1 (ErrInvalidContent path must call callback)", st.ProcessDurationMs.Count)
+		t.Errorf("process count=%d, want 1 (consume only the normal response)", st.ProcessDurationMs.Count)
 	}
 }
 
@@ -512,34 +518,50 @@ func TestClockSeamControlsBothStartAndEnd(t *testing.T) {
 }
 
 func TestProcessDurationObservedBeforePostCallbackWork(t *testing.T) {
-	// Prove process_duration is observed before terminal accounting/checkpoint work.
-	// Strategy: hold checkpoint.mapLock so addCheckpoint blocks after callback
-	// returns. If observation is scoped to consumeFunc (correct), count=1 even
-	// though addCheckpoint is blocked. If observation moved after addCheckpoint
-	// (bug), count=0.
+	// Block checkpoint submission to check that callback timing is recorded first.
 	c, _ := newLatencyConsumer(t, MetricsLevelDetailed)
 
-	var callbackMu sync.Mutex
-	callbackReturned := make(chan struct{})
-	c.consumeFunc = func(topicID string, shardID int, l *pb.LogGroupList) {
-		callbackMu.Lock()
-		defer callbackMu.Unlock()
-		close(callbackReturned)
-	}
 	lc := newWorker(t, c)
-	lc.fetchData()
+	if err := lc.fetchData(); err != nil {
+		t.Fatalf("fetchData: %v", err)
+	}
+	if lc.batchCheckpoint == "" {
+		t.Fatal("precondition: fetchData must populate batchCheckpoint so addCheckpoint blocks on mapLock")
+	}
 
-	// Hold mapLock so addCheckpoint blocks after callback returns.
+	done := make(chan error, 1)
+
 	c.checkpoint.mapLock.Lock()
-	defer c.checkpoint.mapLock.Unlock()
+	defer func() {
+		c.checkpoint.mapLock.Unlock()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("consume returned error after checkpoint lock released: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Errorf("consume did not finish within 2s after mapLock release")
+		}
+	}()
 
-	go lc.consume()
+	go func() {
+		done <- lc.consume()
+	}()
 
-	<-callbackReturned
-	// Acquire callbackMu to guarantee callback has fully returned and
-	// consumeWithTiming's defer (process_duration observation) has executed.
-	callbackMu.Lock()
-	callbackMu.Unlock()
+	// finishProcessAttempt increments processAttempts after the callback timing
+	// defer runs. A signal from within the callback would be too early.
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt64(&c.stats.processAttempts) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("processAttempts=%d, want 1 within 2s (stats must finish before enqueueCheckpoint)",
+				atomic.LoadInt64(&c.stats.processAttempts))
+		}
+		runtime.Gosched()
+	}
+
+	if n := len(done); n != 0 {
+		t.Fatalf("consume completed while mapLock held (done len=%d), checkpoint work must be blocked", n)
+	}
 
 	// Read the process histogram directly to isolate callback timing. GetStats
 	// itself uses pre-aggregated checkpoint atomics and does not take mapLock.

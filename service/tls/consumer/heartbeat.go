@@ -19,6 +19,7 @@ type heartbeatRunner struct {
 	heartbeatExpiredCh <-chan struct{}
 	lock               *sync.RWMutex
 	shards             []*tls.ConsumeShard
+	onShardsUpdated    func([]*tls.ConsumeShard)
 
 	stats *consumerStatsState
 }
@@ -119,14 +120,14 @@ func (h *heartbeatRunner) setShards(shards []*tls.ConsumeShard) {
 	h.lock.Lock()
 	defer h.lock.Unlock()
 
+	if h.onShardsUpdated != nil {
+		h.onShardsUpdated(shards)
+	}
 	h.shards = shards
 }
 
 func (h *heartbeatRunner) clearShards() {
-	h.lock.Lock()
-	defer h.lock.Unlock()
-
-	h.shards = nil
+	h.setShards(nil)
 }
 
 func (h *heartbeatRunner) uploadHeartbeat() error {

@@ -5,6 +5,8 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/md5"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"io/ioutil"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +24,7 @@ import (
 	"github.com/cenkalti/backoff/v4"
 	"github.com/go-kit/kit/log/level"
 	"github.com/volcengine/volc-sdk-golang/base"
+	"github.com/volcengine/volc-sdk-golang/internal/signbody"
 	"github.com/volcengine/volc-sdk-golang/service/tls/innerlogger"
 )
 
@@ -106,7 +110,9 @@ func NewClientWithAPIKey(endpoint, region, apiKey string, credentials ...string)
 func newClient(endpoint, accessKeyID, accessKeySecret, securityToken, region, apiKey string) Client {
 	apiVersion := APIVersion3
 	client := &LsClient{
-		Client:          defaultHttpClient,
+		// Shallow-copy the shared default client so per-instance SetTimeout
+		// never mutates defaultHttpClient; Transport stays shared.
+		Client:          cloneHttpClient(defaultHttpClient),
 		Endpoint:        endpoint,
 		accessLock:      &sync.RWMutex{},
 		AccessKeyID:     accessKeyID,
@@ -130,24 +136,68 @@ func (c *LsClient) SetCustomUserAgent(customUserAgent string) {
 
 // ResetAccessKeyToken reset client's access key token
 func (c *LsClient) ResetAccessKeyToken(accessKeyID, accessKeySecret, securityToken string) {
-	c.accessLock.Lock()
+	mu := c.accessMutex()
+	mu.Lock()
 	c.AccessKeyID = accessKeyID
 	c.AccessKeySecret = accessKeySecret
 	c.SecurityToken = securityToken
-	c.accessLock.Unlock()
+	mu.Unlock()
 }
 
 func (c *LsClient) SetAPIKey(apiKey string) {
-	c.accessLock.Lock()
+	mu := c.accessMutex()
+	mu.Lock()
 	c.APIKey = apiKey
-	c.accessLock.Unlock()
+	mu.Unlock()
 }
 
+// cloneHttpClient returns a shallow copy of src. Transport (and other
+// function/interface fields such as Jar and CheckRedirect) is shared on
+// purpose: http.Transport is safe for concurrent use and owns the connection
+// pool. Mutating the copy's fields therefore never affects src or other
+// clients.
+func cloneHttpClient(src *http.Client) *http.Client {
+	if src == nil {
+		src = defaultHttpClient
+	}
+	if src == nil {
+		return &http.Client{}
+	}
+	copied := *src
+	return &copied
+}
+
+// zeroValueAccessLock guards LsClient values built as &LsClient{} without an
+// explicit accessLock. It is shared by all such zero-value clients; the pointer
+// is never written back to c.accessLock.
+var zeroValueAccessLock = &sync.RWMutex{}
+
+// accessMutex returns the instance lock. A nil accessLock (manually constructed
+// zero value) falls back to the package-level lock so those clients stay
+// concurrent-safe without lazy pointer initialization.
+func (c *LsClient) accessMutex() *sync.RWMutex {
+	if c.accessLock != nil {
+		return c.accessLock
+	}
+	return zeroValueAccessLock
+}
+
+// SetTimeout uses copy-on-write: it clones the current http.Client (sharing the
+// Transport) and publishes the clone. A client injected via SetHttpClient is
+// never mutated.
 func (c *LsClient) SetTimeout(timeout time.Duration) {
-	c.Client.Timeout = timeout
+	mu := c.accessMutex()
+	mu.Lock()
+	copied := cloneHttpClient(c.Client)
+	copied.Timeout = timeout
+	c.Client = copied
+	mu.Unlock()
 }
 
 func (c *LsClient) GetHttpClient() *http.Client {
+	mu := c.accessMutex()
+	mu.RLock()
+	defer mu.RUnlock()
 	return c.Client
 }
 
@@ -155,7 +205,10 @@ func (c *LsClient) SetHttpClient(client *http.Client) error {
 	if client == nil {
 		return errors.New("client can not be nil")
 	}
+	mu := c.accessMutex()
+	mu.Lock()
 	c.Client = client
+	mu.Unlock()
 	return nil
 }
 
@@ -172,10 +225,19 @@ func (c *LsClient) GetRetryPolicy() RetryPolicy {
 }
 
 func (c *LsClient) Request(method, uri string, params map[string]string, headers map[string]string, body []byte) (rsp *http.Response, e error) {
+	if body != nil {
+		copiedBody := make([]byte, len(body))
+		copy(copiedBody, body)
+		body = copiedBody
+	}
+	return c.requestWithContext(context.Background(), method, uri, params, headers, body, 4)
+}
+
+func (c *LsClient) requestWithContext(ctx context.Context, method, uri string, params map[string]string, headers map[string]string, body []byte, callerDepth int) (rsp *http.Response, e error) {
 	defer func() {
 		if e != nil {
 			level.Error(innerlogger.DefaultLogger).Log(
-				"sdk", GetCallerFuncName(3),
+				"sdk", GetCallerFuncName(callerDepth),
 				"uri", fmt.Sprintf("%v", uri),
 				"params", fmt.Sprintf("%+v", params),
 				"headers", fmt.Sprintf("%+v", headers),
@@ -184,11 +246,11 @@ func (c *LsClient) Request(method, uri string, params map[string]string, headers
 		}
 		if innerlogger.DefaultLogger.GetLogLevel() <= innerlogger.LogLevelDebug {
 			level.Debug(innerlogger.DefaultLogger).Log(
-				"sdk", GetCallerFuncName(3),
+				"sdk", GetCallerFuncName(callerDepth),
 				"uri", fmt.Sprintf("%v", uri),
 				"params", fmt.Sprintf("%+v", params),
 				"headers", fmt.Sprintf("%+v", headers),
-				"body", string(body),
+				"body", requestBodyForDebugLog(uri, body),
 				"error", e,
 			)
 		}
@@ -215,25 +277,36 @@ func (c *LsClient) Request(method, uri string, params map[string]string, headers
 	}
 
 	policy := c.GetRetryPolicy()
+	// Retries run serially on this goroutine, so one digest cache is safe to reuse.
+	var digest requestBodyDigest
 
 	// 为当前请求创建独立的上下文，限定重试的最大耗时
-	ctx, cancel := context.WithTimeout(context.Background(), policy.TotalTimeout)
+	retryCtx, cancel := context.WithTimeout(ctx, policy.TotalTimeout)
 	defer cancel()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if headers == nil {
+		headers = make(map[string]string)
+	}
+	// Prepare headers once. Each attempt gets a fresh signature.
+	c.prepareRequestHeaders(headers, body)
 	attempts := 0
 	retryOp := func() (bool, error) {
-		attempts++
-		// 为单次 HTTP 尝试创建独立的请求上下文，避免重试上下文在成功返回时立即取消导致服务端感知 cancel
-		// 每次尝试的超时时间取 HTTP 客户端的 Timeout（若未设置则由默认客户端提供）
-		perAttemptTimeout := c.Client.Timeout
-		if perAttemptTimeout <= 0 {
-			perAttemptTimeout = time.Second * 60
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
-		reqCtx, reqCancel := context.WithTimeout(ctx, perAttemptTimeout)
-		defer reqCancel()
-		r, iErr = c.realRequest(reqCtx, method, realUri, headers, body)
+		attempts++
+		// The response body remains open for the caller after the retry loop returns.
+		r, iErr = c.realRequestWithDigest(ctx, method, realUri, headers, body, &digest)
 		if iErr != nil {
 			level.Error(innerlogger.DefaultLogger).Log("msg", "Request failed", "reason", iErr)
-			level.Debug(innerlogger.DefaultLogger).Log("method", method, "uri", realUri, "headers", headers, "body", string(body))
+			// Gate requestBodyForDebugLog (which copies/redacts the body) on the
+			// debug level before evaluating its arguments.
+			if innerlogger.DefaultLogger.GetLogLevel() <= innerlogger.LogLevelDebug {
+				level.Debug(innerlogger.DefaultLogger).Log("method", method, "uri", realUri, "headers", headers, "body", requestBodyForDebugLog(uri, body))
+			}
 		}
 		if iErr == nil {
 			return false, nil
@@ -250,12 +323,27 @@ func (c *LsClient) Request(method, uri string, params map[string]string, headers
 	// 使用 RetryWithConditionTicker + backoff.ExponentialBackOff
 	exp := policy.ExponentialBackOff()
 
-	retryErr := RetryWithConditionTicker(ctx, backoff.WithContext(exp, ctx), retryOp)
+	retryErr := RetryWithConditionTicker(retryCtx, backoff.WithContext(exp, retryCtx), retryOp)
 
+	if err := ctx.Err(); err != nil && (retryErr != nil || r == nil) {
+		return nil, err
+	}
 	if retryErr != nil {
 		return r, retryErr
 	}
 	return r, iErr
+}
+
+func requestBodyForDebugLog(uri string, body []byte) string {
+	if i := strings.IndexByte(uri, '?'); i >= 0 {
+		uri = uri[:i]
+	}
+	switch uri {
+	case PathCreateImportTask, PathModifyImportTask:
+		return ""
+	default:
+		return string(body)
+	}
 }
 
 func (c *LsClient) assembleHeader(request CommonRequest, headers map[string]string) map[string]string {
@@ -269,32 +357,48 @@ func (c *LsClient) assembleHeader(request CommonRequest, headers map[string]stri
 	return newHeaders
 }
 
-func appendParam(originalUrl string, params map[string]string) string {
-	if len(params) == 0 {
-		return originalUrl
+func (c *LsClient) assembleMultiTopicHeaders(request CommonRequest, headers map[string]string, multiTopic bool) map[string]string {
+	if multiTopic {
+		headers[IsMultiTopicSearch] = "true"
 	}
-
-	urlBuilder := strings.Builder{}
-	urlBuilder.WriteString(originalUrl)
-	urlBuilder.WriteString("?")
-
-	var offset = 0
-
-	for key, value := range params {
-		urlBuilder.WriteString(key)
-		urlBuilder.WriteString("=")
-		urlBuilder.WriteString(value)
-
-		if offset != len(params)-1 {
-			urlBuilder.WriteString("&")
+	merged := c.assembleHeader(request, headers)
+	// Send a single value for each header set by the SDK, regardless of the caller's casing.
+	for name := range request.Headers {
+		for sdkName := range headers {
+			if name != sdkName && strings.EqualFold(name, sdkName) {
+				delete(merged, name)
+				break
+			}
 		}
-		offset++
 	}
-
-	return urlBuilder.String()
+	return merged
 }
 
-func (c *LsClient) realRequest(ctx context.Context, method, uri string, headers map[string]string, body []byte) (*http.Response, error) {
+func appendParam(originalURL string, params map[string]string) string {
+	if len(params) == 0 {
+		return originalURL
+	}
+	values := make(url.Values, len(params))
+	for key, value := range params {
+		values.Set(key, value)
+	}
+	return originalURL + "?" + values.Encode()
+}
+
+type requestBodyDigest struct {
+	sha256Hex string
+}
+
+func (d *requestBodyDigest) sha256(body []byte) string {
+	if d.sha256Hex == "" {
+		sum := sha256.Sum256(body)
+		d.sha256Hex = hex.EncodeToString(sum[:])
+	}
+	return d.sha256Hex
+}
+
+// prepareRequestHeaders applies SDK default headers and the body checksum.
+func (c *LsClient) prepareRequestHeaders(headers map[string]string, body []byte) {
 	if len(c.CustomUserAgent) == 0 {
 		headers[AgentHeader] = defaultUserAgent
 	} else {
@@ -306,14 +410,16 @@ func (c *LsClient) realRequest(ctx context.Context, method, uri string, headers 
 		headers[HeaderAPIVersion] = c.APIVersion
 	}
 
+	// The service compares Content-MD5 as uppercase hexadecimal when present.
 	if body != nil {
 		bodyMD5 := fmt.Sprintf("%X", md5.Sum(body))
 		headers[ContentMd5Header] = bodyMD5
 	}
+}
 
-	reader := bytes.NewReader(body)
+func (c *LsClient) realRequestWithDigest(ctx context.Context, method, uri string, headers map[string]string, body []byte, digest *requestBodyDigest) (*http.Response, error) {
 	urlStr := fmt.Sprintf("%s%s", c.Endpoint, uri)
-	req, err := http.NewRequest(method, urlStr, reader)
+	req, err := http.NewRequestWithContext(ctx, method, urlStr, bytes.NewReader(body))
 	if err != nil {
 		return nil, NewClientError(err)
 	}
@@ -322,12 +428,18 @@ func (c *LsClient) realRequest(ctx context.Context, method, uri string, headers 
 		req.Header.Add(k, v)
 	}
 
-	c.accessLock.RLock()
+	mu := c.accessMutex()
+	mu.RLock()
 	accessKeyID := c.AccessKeyID
 	accessKeySecret := c.AccessKeySecret
 	securityToken := c.SecurityToken
 	apiKey := c.APIKey
-	c.accessLock.RUnlock()
+	httpClient := c.Client
+	mu.RUnlock()
+	if httpClient == nil {
+		// Keep &LsClient{} usable; the default client carries the default policy.
+		httpClient = defaultHttpClient
+	}
 
 	if apiKey != "" && isAnonymousAction(uri) {
 		req.Header.Set(AnonymousIdentityHeader, apiKey)
@@ -344,11 +456,14 @@ func (c *LsClient) realRequest(ctx context.Context, method, uri string, headers 
 			Service:         ServiceName,
 			SessionToken:    securityToken,
 		}
+		bodyHash := digest.sha256(body)
+		req.Body = signbody.New(req.Body, bodyHash)
 		req = credential.Sign(req)
 	}
 
-	// Get ready to do request
-	resp, err := c.Client.Do(req)
+	// Get ready to do request. The client snapshot was taken under the lock
+	// above; Do is a network call and must never hold accessLock.
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()

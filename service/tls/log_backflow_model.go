@@ -1,8 +1,13 @@
 package tls
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
+	"math/big"
+	"strconv"
+	"strings"
 )
 
 const (
@@ -88,6 +93,8 @@ type LogBackFlowQueryField struct {
 	Column string `json:"Column,omitempty"`
 }
 
+// LogBackFlowQueryFilter preserves large JSON numbers as json.Number when
+// decoding and re-encoding through float64 would change their value.
 type LogBackFlowQueryFilter struct {
 	Field     string        `json:"Field,omitempty"`
 	Value     interface{}   `json:"Value,omitempty"`
@@ -122,23 +129,55 @@ func (v *LogBackFlowQueryFilter) UnmarshalJSON(data []byte) error {
 		Values   []interface{} `json:"Values"`
 		Operator string        `json:"Operator"`
 	}
-	if err := json.Unmarshal(data, &wire); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&wire); err != nil {
+		return err
+	}
+	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
+		if err == nil {
+			err = errors.New("unexpected trailing JSON in log backflow query filter")
+		}
+		return err
+	}
+	value, err := decodeDynamicJSONNumbers(wire.Value, keepBackFlowFilterJSONNumber)
+	if err != nil {
+		return err
+	}
+	if _, err := decodeDynamicJSONNumbers(wire.Values, keepBackFlowFilterJSONNumber); err != nil {
 		return err
 	}
 	v.Field = wire.Field
-	v.Value = wire.Value
-	v.ValuesAny = wire.Values
+	v.Value = value
+	v.ValuesAny = nil
 	v.Operator = wire.Operator
 	v.Values = nil
 	for _, value := range wire.Values {
 		stringValue, ok := value.(string)
 		if !ok {
 			v.Values = nil
+			v.ValuesAny = wire.Values
 			return nil
 		}
 		v.Values = append(v.Values, stringValue)
 	}
 	return nil
+}
+
+func keepBackFlowFilterJSONNumber(value json.Number, rounded float64) bool {
+	exact := strconv.FormatFloat(rounded, 'f', 0, 64)
+	// A large float64 may hold the integer exactly while encoding/json writes
+	// a shorter decimal that differs as a JSON number.
+	if strconv.FormatFloat(rounded, 'f', -1, 64) != exact {
+		return true
+	}
+	original := value.String()
+	if !strings.ContainsAny(original, ".eE") {
+		return original != exact
+	}
+	// Exponent and decimal forms can denote the same integer.
+	parsed, ok := new(big.Rat).SetString(original)
+	return !ok || parsed.Cmp(new(big.Rat).SetFloat64(rounded)) != 0
 }
 
 type LogBackFlowQueryParams struct {
@@ -161,8 +200,8 @@ type CreateLogBackFlowTaskRequest struct {
 	ShipperToTosInfo       *LogBackFlowShipperToTosInfo       `json:"ShipperToTosInfo,omitempty"`
 	ShipperToAgentLoopInfo *LogBackFlowShipperToAgentLoopInfo `json:"ShipperToAgentLoopInfo,omitempty"`
 	TaskName               string                             `json:"TaskName"`
-	// Deprecated: current log-service no longer accepts ScheduleSqlTaskInfo in create requests.
-	ScheduleSqlTaskInfo *LogBackFlowScheduleSqlTaskInfo `json:"-"`
+	// Deprecated: Use ETLTaskInfo for log backflow creation.
+	ScheduleSqlTaskInfo *LogBackFlowScheduleSqlTaskInfo `json:"ScheduleSqlTaskInfo,omitempty"`
 }
 
 func (v *CreateLogBackFlowTaskRequest) CheckValidation() error {
@@ -176,11 +215,14 @@ func (v *CreateLogBackFlowTaskRequest) CheckValidation() error {
 		v.LogBackFlowTaskSource.LogBackFlowTaskTopicSource.ProjectID == "" || v.LogBackFlowTaskSource.LogBackFlowTaskTopicSource.TopicID == "" {
 		return errors.New("Invalid argument, invalid LogBackFlowTaskSource")
 	}
+	if v.ScheduleSqlTaskInfo != nil {
+		return errors.New("Invalid argument, ScheduleSqlTaskInfo is not supported for task creation")
+	}
 	if v.ETLTaskInfo == nil {
 		return errors.New("Invalid argument, empty ETLTaskInfo")
 	}
-	if !isValidLogBackFlowETLTaskInfo(v.ETLTaskInfo) {
-		return errors.New("Invalid argument, invalid ETLTaskInfo")
+	if err := validateLogBackFlowETLTaskInfo(v.ETLTaskInfo); err != nil {
+		return err
 	}
 	if v.QueryParams != nil && len(v.QueryParams.Fields) == 0 {
 		return errors.New("Invalid argument, empty QueryParams.Fields")
@@ -190,9 +232,6 @@ func (v *CreateLogBackFlowTaskRequest) CheckValidation() error {
 	}
 	if v.ShipperToTosInfo != nil && v.ShipperToAgentLoopInfo != nil {
 		return errors.New("Invalid argument, ShipperToTosInfo and ShipperToAgentLoopInfo are mutually exclusive")
-	}
-	if v.ScheduleSqlTaskInfo != nil {
-		return errors.New("Invalid argument, ScheduleSqlTaskInfo is no longer supported")
 	}
 	return nil
 }
@@ -220,16 +259,17 @@ type DeleteLogBackFlowTaskResponse struct {
 
 type DescribeLogBackFlowTasksRequest struct {
 	CommonRequest
-	PageNumber  *int     `json:"PageNumber,omitempty"`
-	PageSize    *int     `json:"PageSize,omitempty"`
-	TopicIDList []string `json:"TopicIDList,omitempty"`
-	TaskID      *string  `json:"TaskId,omitempty"`
-	TaskName    *string  `json:"TaskName,omitempty"`
-	Status      *string  `json:"Status,omitempty"`
-	ETLTaskID   *string  `json:"ETLTaskId,omitempty"`
-	ShipperID   *string  `json:"ShipperId,omitempty"`
+	IamProjectName *string  `json:"IamProjectName,omitempty"`
+	PageNumber     *int     `json:"PageNumber,omitempty"`
+	PageSize       *int     `json:"PageSize,omitempty"`
+	TopicIDList    []string `json:"TopicIDList,omitempty"`
+	TaskID         *string  `json:"TaskId,omitempty"`
+	TaskName       *string  `json:"TaskName,omitempty"`
+	Status         *string  `json:"Status,omitempty"`
+	ETLTaskID      *string  `json:"ETLTaskId,omitempty"`
+	ShipperID      *string  `json:"ShipperId,omitempty"`
 	// Deprecated: current log-service no longer supports ScheduleSQLTaskId as a query filter.
-	ScheduleSQLTaskID *string `json:"-"`
+	ScheduleSQLTaskID *string `json:"ScheduleSQLTaskId,omitempty"`
 }
 
 func (v *DescribeLogBackFlowTasksRequest) CheckValidation() error {
@@ -252,9 +292,15 @@ func isValidLogBackFlowTaskStatus(status string) bool {
 	}
 }
 
-func isValidLogBackFlowETLTaskInfo(info *LogBackFlowETLTaskInfo) bool {
-	return info != nil && info.Script != "" && len(info.TargetResources) == 1 &&
-		info.TargetResources[0].TopicID != "" && info.TargetResources[0].Alias != ""
+func validateLogBackFlowETLTaskInfo(info *LogBackFlowETLTaskInfo) error {
+	if info.Script == "" || len(info.TargetResources) != 1 ||
+		info.TargetResources[0].TopicID == "" || info.TargetResources[0].Alias == "" {
+		return errors.New("Invalid argument, invalid ETLTaskInfo")
+	}
+	if info.TargetResources[0].RoleTrn != nil {
+		return errors.New("Invalid argument, ETLTaskInfo.TargetResources.RoleTrn must be nil")
+	}
+	return nil
 }
 
 type LogBackFlowRelaTasksInfo struct {
@@ -300,7 +346,7 @@ type ModifyLogBackFlowTaskRequest struct {
 	ShipperToAgentLoopInfo *LogBackFlowShipperToAgentLoopInfo `json:"ShipperToAgentLoopInfo,omitempty"`
 	TaskID                 string                             `json:"TaskId"`
 	// Deprecated: current log-service no longer accepts ScheduleSqlTaskInfo in modify requests.
-	ScheduleSqlTaskInfo *LogBackFlowScheduleSqlTaskInfo `json:"-"`
+	ScheduleSqlTaskInfo *LogBackFlowScheduleSqlTaskInfo `json:"ScheduleSqlTaskInfo,omitempty"`
 }
 
 func (v *ModifyLogBackFlowTaskRequest) CheckValidation() error {
@@ -310,8 +356,10 @@ func (v *ModifyLogBackFlowTaskRequest) CheckValidation() error {
 	if v.QueryParams != nil && v.ETLTaskInfo == nil {
 		return errors.New("Invalid argument, QueryParams requires ETLTaskInfo")
 	}
-	if v.ETLTaskInfo != nil && !isValidLogBackFlowETLTaskInfo(v.ETLTaskInfo) {
-		return errors.New("Invalid argument, invalid ETLTaskInfo")
+	if v.ETLTaskInfo != nil {
+		if err := validateLogBackFlowETLTaskInfo(v.ETLTaskInfo); err != nil {
+			return err
+		}
 	}
 	if v.QueryParams != nil && len(v.QueryParams.Fields) == 0 {
 		return errors.New("Invalid argument, empty QueryParams.Fields")

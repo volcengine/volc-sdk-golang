@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/ioutil"
+	"math"
 	"net/http"
 	"strconv"
 )
@@ -22,6 +23,9 @@ func (v *DescribeCursorTimeRequest) CheckValidation() error {
 	if v.ShardID == nil {
 		return errors.New("Invalid argument, empty ShardID")
 	}
+	if *v.ShardID < 0 || *v.ShardID > math.MaxInt32 {
+		return errors.New("Invalid argument, ShardID must be a non-negative int32")
+	}
 	if v.Cursor == "" {
 		return errors.New("Invalid argument, empty Cursor")
 	}
@@ -38,14 +42,15 @@ func (c *LsClient) DescribeCursorTime(request *DescribeCursorTimeRequest) (r *De
 		return nil, NewClientError(err)
 	}
 	reqHeaders := map[string]string{"Content-Type": "application/json"}
-	params := map[string]string{"Cursor": request.Cursor}
-	if request.TopicID != "" {
-		params["TopicId"] = request.TopicID
+	params := map[string]string{
+		"TopicId": request.TopicID,
+		"ShardId": strconv.Itoa(*request.ShardID),
 	}
-	if request.ShardID != nil {
-		params["ShardId"] = strconv.Itoa(*request.ShardID)
+	body, err := json.Marshal(map[string]string{"Cursor": request.Cursor})
+	if err != nil {
+		return nil, err
 	}
-	rawResponse, err := c.Request(http.MethodGet, PathDescribeCursorTime, params, c.assembleHeader(request.CommonRequest, reqHeaders), nil)
+	rawResponse, err := c.Request(http.MethodPost, PathDescribeCursorTime, params, c.assembleHeader(request.CommonRequest, reqHeaders), body)
 	if err != nil {
 		return nil, err
 	}

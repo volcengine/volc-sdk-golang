@@ -34,6 +34,16 @@ type Config struct {
 	// source-incompatible with external unkeyed Config literals; users should
 	// construct Config with keyed fields.
 	MetricsLevel MetricsLevel
+
+	// DisableSkipInvalidOriginalFrame requests the ordinary ConsumeLogs
+	// fallback for individual bad frames too. By default a complete Original
+	// PB page with an advancing cursor skips only the undecodable frames.
+	DisableSkipInvalidOriginalFrame bool
+	// MaxFetchLogSize sets the per-shard Size threshold in stored bytes.
+	// It does not bound decoded memory. Nil omits the field, including on fallback.
+	MaxFetchLogSize *int `json:",omitempty" yaml:",omitempty"`
+	// MaxFetchLogCount sets the per-shard LogCount threshold. Nil omits it.
+	MaxFetchLogCount *int `json:",omitempty" yaml:",omitempty"`
 }
 
 func GetDefaultConsumerConfig() *Config {
@@ -99,6 +109,12 @@ func validateConsumerConfig(c *Config) error {
 
 	if c.MaxFetchLogGroupCount <= 0 || c.MaxFetchLogGroupCount > 1000 {
 		return errors.New("invalid MaxFetchLogGroupCount. acceptable range: (1, 1000]")
+	}
+	if size := c.MaxFetchLogSize; size != nil && (*size < 0 || *size > 20<<20) {
+		return errors.New("invalid MaxFetchLogSize. acceptable range: [0, 20971520] bytes")
+	}
+	if count := c.MaxFetchLogCount; count != nil && (*count < 0 || *count > 100000) {
+		return errors.New("invalid MaxFetchLogCount. acceptable range: [0, 100000]")
 	}
 
 	return nil

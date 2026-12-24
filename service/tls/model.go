@@ -12,6 +12,7 @@ import (
 
 type CommonResponse struct {
 	RequestID string `json:"RequestId"`
+	Message   string `json:"Message,omitempty"`
 }
 
 type CommonRequest struct {
@@ -85,6 +86,7 @@ type DescribeProjectsRequest struct {
 	IsFullName     bool
 	IamProjectName *string
 	Tags           []TagInfo
+	TopicTypes     []int // 服务端使用 0（日志）、1（OLAP）、2（指标）。
 }
 
 func (v *DescribeProjectsRequest) CheckValidation() error {
@@ -321,6 +323,7 @@ type BindProcessor struct {
 }
 
 type Value struct {
+	Description    string         `json:"Description,omitempty"`
 	ValueType      string         `json:"ValueType"`
 	Delimiter      string         `json:"Delimiter"`
 	CaseSensitive  bool           `json:"CaseSensitive"`
@@ -440,9 +443,14 @@ type AnalysisResult struct {
 	Data   []map[string]interface{} `json:"Data"`
 }
 
+type RegionTopic struct {
+	Region string `json:"Region"`
+	Topic  string `json:"Topic"`
+}
+
 type SearchLogsRequest struct {
 	CommonRequest
-	TopicID       string `json:"TopicId"`
+	TopicID       string `json:"TopicId,omitempty"`
 	Query         string `json:"Query"`
 	StartTime     int64  `json:"StartTime"`
 	EndTime       int64  `json:"EndTime"`
@@ -453,16 +461,23 @@ type SearchLogsRequest struct {
 	AccurateQuery *bool  `json:"AccurateQuery,omitempty"`
 	MustComplete  *bool  `json:"MustComplete,omitempty"`
 	Offset        *int64 `json:"Offset,omitempty"`
+	// RegionTopics selects multi-topic search and can be used without TopicID.
+	RegionTopics []*RegionTopic `json:"RegionTopics,omitempty"`
 }
 
 func (v *SearchLogsRequest) CheckValidation() error {
-	if len(v.TopicID) <= 0 {
+	if v.TopicID == "" && len(v.RegionTopics) == 0 {
 		return errors.New("Invalid argument, empty TopicID")
 	}
 	if v.EndTime < v.StartTime {
 		return errors.New("Invalid argument EndTime < StartTime")
 	}
 	return nil
+}
+
+type SearchLogError struct {
+	TopicID  string `json:"TopicId"`
+	ErrorMsg string `json:"ErrorMsg"`
 }
 
 type SearchLogsResponse struct {
@@ -478,6 +493,8 @@ type SearchLogsResponse struct {
 	Context            string                   `json:"Context"`
 	HighLight          []map[string]interface{} `json:"HighLight,omitempty"`
 	ElapsedMillisecond int64                    `json:"ElapsedMillisecond,omitempty"`
+	// Errors reports individual topic failures, including when Status is complete.
+	Errors []SearchLogError `json:"Errors,omitempty"`
 }
 
 type DescribeShardsRequest struct {
@@ -595,6 +612,8 @@ type ConsumeLogsRequest struct {
 	Original      bool
 	EndCursor     *string `json:",omitempty"`
 	LogGroupCount *int    `json:",omitempty"`
+	LogCount      *int    `json:",omitempty"`
+	LogSize       *int    `json:",omitempty"`
 	Compression   *string `json:",omitempty"`
 	Offset        *int64  `json:"Offset,omitempty"`
 
@@ -615,11 +634,42 @@ func (v *ConsumeLogsRequest) CheckValidation() error {
 	return nil
 }
 
+// InvalidOriginalFrame identifies a failed IO in an otherwise complete
+// Original PB page. Index is zero-based. LogCount is untrusted metadata.
+type InvalidOriginalFrame struct {
+	Index        int
+	Cursor       string
+	CompressType string
+	OriginLen    int32
+	LogCount     int32
+	Err          error
+}
+
+// MarshalJSON encodes Err as its message or null, preserving the original
+// error for callers that inspect the error chain.
+func (f InvalidOriginalFrame) MarshalJSON() ([]byte, error) {
+	type frameJSON InvalidOriginalFrame
+	out := struct {
+		frameJSON
+		Err *string `json:"Err"`
+	}{
+		frameJSON: frameJSON(f),
+	}
+	if f.Err != nil {
+		msg := f.Err.Error()
+		out.Err = &msg
+	}
+	return json.Marshal(out)
+}
+
 type ConsumeLogsResponse struct {
 	CommonResponse
 	Cursor string //X-Tls-Cursor
 	Count  int    //X-Tls-Count
 	Logs   *pb.LogGroupList
+	// On ErrInvalidContent, only a complete page with isolated bad frames
+	// carries these details. Logs contains the good groups in original order.
+	InvalidOriginalFrames []InvalidOriginalFrame `json:",omitempty"`
 }
 
 type DescribeLogContextRequest struct {
@@ -645,6 +695,7 @@ func (v *DescribeLogContextRequest) CheckValidation() error {
 
 type DescribeLogContextResponse struct {
 	CommonResponse
+	// DescribeLogContext uses float64 for ordinary numbers and json.Number for integers that would round.
 	LogContextInfos []map[string]interface{} `json:"LogContextInfos"`
 	PrevOver        bool                     `json:"PrevOver"`
 	NextOver        bool                     `json:"NextOver"`
@@ -879,21 +930,23 @@ type DescribeBoundHostGroupsResponse struct {
 }
 
 type RuleInfo struct {
-	TopicID        string         `json:"TopicId"`
-	TopicName      string         `json:"TopicName"`
-	RuleID         string         `json:"RuleId"`
-	RuleName       string         `json:"RuleName"`
-	Paths          []string       `json:"Paths"`
-	LogType        string         `json:"LogType"`
-	ExtractRule    ExtractRule    `json:"ExtractRule"`
-	ExcludePaths   []ExcludePath  `json:"ExcludePaths"`
-	UserDefineRule UserDefineRule `json:"UserDefineRule"`
-	LogSample      string         `json:"LogSample"`
-	InputType      int            `json:"InputType"`
-	ContainerRule  ContainerRule  `json:"ContainerRule"`
-	CreateTime     string         `json:"CreateTime"`
-	ModifyTime     string         `json:"ModifyTime"`
-	Pause          int            `json:"Pause"`
+	TopicID            string         `json:"TopicId"`
+	TopicName          string         `json:"TopicName"`
+	RuleID             string         `json:"RuleId"`
+	RuleName           string         `json:"RuleName"`
+	Paths              []string       `json:"Paths"`
+	LogType            string         `json:"LogType"`
+	ExtractRule        ExtractRule    `json:"ExtractRule"`
+	ExcludePaths       []ExcludePath  `json:"ExcludePaths"`
+	UserDefineRule     UserDefineRule `json:"UserDefineRule"`
+	LogSample          string         `json:"LogSample"`
+	InputType          int            `json:"InputType"`
+	ContainerRule      ContainerRule  `json:"ContainerRule"`
+	CreateTime         string         `json:"CreateTime"`
+	ModifyTime         string         `json:"ModifyTime"`
+	Pause              int            `json:"Pause"`
+	RuleType           int            `json:"RuleType"`
+	MetricScrapeConfig string         `json:"MetricScrapeConfig,omitempty"`
 }
 
 type HostGroupInfo struct {
@@ -1390,16 +1443,7 @@ func (v *ModifyAlarmWebhookIntegrationReq) CheckValidation() error {
 	if len(v.WebhookID) <= 0 {
 		return errors.New("Invalid argument, empty WebhookID")
 	}
-	if len(v.WebhookName) <= 0 {
-		return errors.New("Invalid argument, empty WebhookName")
-	}
-	if len(v.WebhookType) <= 0 {
-		return errors.New("Invalid argument, empty WebhookType")
-	}
-	if len(v.WebhookUrl) <= 0 {
-		return errors.New("Invalid argument, empty WebhookUrl")
-	}
-	return nil
+	return validateWebhookIntegration(v.WebhookName, v.WebhookType, v.WebhookUrl, v.WebhookMethod, v.WebhookHeaders)
 }
 
 type DescribeAlarmsRequest struct {
@@ -1419,9 +1463,6 @@ type DescribeAlarmsRequest struct {
 }
 
 func (v *DescribeAlarmsRequest) CheckValidation() error {
-	if len(v.ProjectID) <= 0 {
-		return errors.New("Invalid argument, empty ProjectID")
-	}
 	return nil
 }
 
@@ -1523,18 +1564,51 @@ type CreateAlarmWebhookIntegrationRequest struct {
 }
 
 func (v *CreateAlarmWebhookIntegrationRequest) CheckValidation() error {
-	if len(v.WebhookName) <= 0 {
+	var headers []GeneralWebhookHeaderKV
+	if v.WebhookHeaders != nil {
+		headers = *v.WebhookHeaders
+	}
+	return validateWebhookIntegration(v.WebhookName, v.WebhookType, v.WebhookUrl, v.WebhookMethod, headers)
+}
+
+// Only WebhookType uses these wire values. ReceiverChannels retains the public names.
+func webhookIntegrationType(value string) string {
+	switch value {
+	case WebhookTypeGeneralWebhook:
+		return "custom"
+	case WebhookTypeLark:
+		return "lark"
+	case WebhookTypeDingTalk:
+		return "dingtalk"
+	case WebhookTypeWeChat:
+		return "wechat"
+	default:
+		return value
+	}
+}
+
+func validateWebhookIntegration(name, typ, url string, method *string, headers []GeneralWebhookHeaderKV) error {
+	if name == "" {
 		return errors.New("Invalid argument, empty WebhookName")
 	}
-	if len(v.WebhookType) <= 0 {
+	if typ == "" {
 		return errors.New("Invalid argument, empty WebhookType")
 	}
-	if len(v.WebhookUrl) <= 0 {
+	if url == "" {
 		return errors.New("Invalid argument, empty WebhookUrl")
 	}
-	if v.WebhookType == WebhookTypeGeneralWebhook {
-		if v.WebhookHeaders == nil || len(*v.WebhookHeaders) == 0 {
-			return errors.New("Invalid argument, empty WebhookHeaders")
+	if webhookIntegrationType(typ) != "custom" {
+		return nil
+	}
+	if method == nil || (*method != http.MethodPost && *method != http.MethodPut) {
+		return errors.New("Invalid argument, WebhookMethod must be POST or PUT")
+	}
+	if len(headers) == 0 {
+		return errors.New("Invalid argument, empty WebhookHeaders")
+	}
+	for _, header := range headers {
+		if header.Key == nil || *header.Key == "" || header.Value == nil || *header.Value == "" {
+			return errors.New("Invalid argument, WebhookHeaders requires non-empty keys and values")
 		}
 	}
 	return nil
@@ -1700,11 +1774,13 @@ func (v *CreateDownloadTaskRequest) CheckValidation() error {
 	if len(v.DataFormat) <= 0 {
 		return errors.New("Invalid argument, empty DataFormat")
 	}
-	if len(v.Sort) <= 0 {
-		return errors.New("Invalid argument, empty Sort")
-	}
-	if v.Limit <= 0 {
-		return errors.New("Invalid argument, empty Limit")
+	if v.TaskType != 2 {
+		if len(v.Sort) <= 0 {
+			return errors.New("Invalid argument, empty Sort")
+		}
+		if v.Limit <= 0 {
+			return errors.New("Invalid argument, empty Limit")
+		}
 	}
 	if len(v.Compression) <= 0 {
 		return errors.New("Invalid argument, empty Compression")
@@ -1747,6 +1823,7 @@ type DownloadTaskResp struct {
 	CreateTime      string                       `json:"CreateTime"`
 	TaskType        int                          `json:"TaskType"`
 	AllowIncomplete bool                         `json:"AllowIncomplete"`
+	MustComplete    bool                         `json:"MustComplete"`
 	LogContextInfos *DownloadTaskLogContextInfos `json:"LogContextInfos,omitempty"`
 }
 type DescribeDownloadTasksResponse struct {
@@ -1855,15 +1932,17 @@ type HistogramInfoV1 struct {
 
 type DescribeHistogramV1Request struct {
 	CommonRequest
-	TopicID   string `json:"TopicId"`
+	TopicID   string `json:"TopicId,omitempty"`
 	Query     string `json:"Query"`
 	StartTime int64  `json:"StartTime"`
 	EndTime   int64  `json:"EndTime"`
 	Interval  int64  `json:"Interval,omitempty"`
+	// RegionTopics selects multi-topic search and can be used without TopicID.
+	RegionTopics []*RegionTopic `json:"RegionTopics,omitempty"`
 }
 
 func (v *DescribeHistogramV1Request) CheckValidation() error {
-	if len(v.TopicID) <= 0 {
+	if v.TopicID == "" && len(v.RegionTopics) == 0 {
 		return errors.New("Invalid argument, empty TopicID")
 	}
 	if v.EndTime < v.StartTime {
@@ -1967,7 +2046,7 @@ type DescribeConsumerGroupsRequest struct {
 	ProjectName       string  `json:"ProjectName"`
 	ConsumerGroupName string  `json:"ConsumerGroupName"`
 	TopicID           string  `json:"TopicID"`
-	TopicName         *string `json:"TopicName,omitempty"`
+	TopicName         *string `json:"TopicName,omitempty"` // Use TopicID for topic filtering on TLS 6.10.2.
 	IamProjectName    *string `json:"IamProjectName,omitempty"`
 	PageNumber        int
 	PageSize          int
@@ -2579,13 +2658,14 @@ type ModifyTraceInstanceResponse struct {
 }
 
 type TargetResource struct {
-	Alias      string  `json:"Alias"`
-	TopicID    string  `json:"TopicId"`
-	Region     string  `json:"Region"`
-	RoleTrn    *string `json:"RoleTrn,omitempty"`
-	ServiceTrn *string `json:"ServiceTrn,omitempty"`
-	ProxyPoint *string `json:"ProxyPoint,omitempty"`
-	Endpoint   *string `json:"Endpoint,omitempty"`
+	Alias       string  `json:"Alias"`
+	TopicID     string  `json:"TopicId"`
+	Region      string  `json:"Region"`
+	RoleTrn     *string `json:"RoleTrn,omitempty"`
+	ServiceTrn  *string `json:"ServiceTrn,omitempty"`
+	ProxyPoint  *string `json:"ProxyPoint,omitempty"`
+	Endpoint    *string `json:"Endpoint,omitempty"`
+	EnableMedia *bool   `json:"EnableMedia,omitempty"`
 }
 
 type CreateETLTaskRequest struct {
@@ -2689,10 +2769,12 @@ type ModifyETLTaskStatusRequest struct {
 }
 
 type TosSourceInfo struct {
-	Bucket       string `json:"bucket,omitempty"`
-	Prefix       string `json:"prefix,omitempty"`
-	Region       string `json:"region,omitempty"`
-	CompressType string `json:"compress_type,omitempty"`
+	Bucket         string `json:"bucket,omitempty"`
+	Prefix         string `json:"prefix,omitempty"`
+	Region         string `json:"region,omitempty"`
+	CompressType   string `json:"compress_type,omitempty"`
+	ImportArchived *bool  `json:"import_archived,omitempty"`
+	Incremental    *bool  `json:"incremental,omitempty"`
 }
 
 type KafkaSourceInfo struct {
@@ -2710,9 +2792,29 @@ type KafkaSourceInfo struct {
 	TimeSourceDefault int    `json:"time_source_default,omitempty"`
 }
 
+type EsLogTimeConfig struct {
+	QueryStartTime *int64 `json:"query_start_time,omitempty"`
+	QueryEndTime   *int64 `json:"query_end_time,omitempty"`
+	LogTimeField   string `json:"log_time_field,omitempty"`
+	LogTimeFormat  string `json:"log_time_format,omitempty"`
+	LogTimeZone    string `json:"log_time_zone,omitempty"`
+}
+
+type EsSourceInfo struct {
+	Endpoint                 string           `json:"endpoint,omitempty"`
+	Username                 string           `json:"username,omitempty"`
+	Password                 string           `json:"password,omitempty"`
+	Index                    string           `json:"index,omitempty"`
+	QueryString              string           `json:"query_string,omitempty"`
+	LogTimeConfig            *EsLogTimeConfig `json:"log_time_config,omitempty"`
+	ImportMode               string           `json:"import_mode,omitempty"`
+	MaxImportTimeDelaySecond *int             `json:"max_import_time_delay_second,omitempty"`
+}
+
 type ImportSourceInfo struct {
 	*TosSourceInfo   `json:"TosSourceInfo,omitempty"`
 	*KafkaSourceInfo `json:"KafkaSourceInfo,omitempty"`
+	*EsSourceInfo    `json:"EsSourceInfo,omitempty"`
 }
 
 type ImportExtractRule struct {
@@ -2955,13 +3057,21 @@ type ContentInfo struct {
 	ParquetInfo *ParquetInfo `json:"ParquetInfo,omitempty"`
 }
 
+type PartitionFromValue struct {
+	Key      string `json:"Key"`
+	Regex    string `json:"Regex"`
+	Position string `json:"Position"`
+}
+
 type TosShipperInfo struct {
-	Bucket          string `json:"Bucket,omitempty"`
-	Prefix          string `json:"Prefix,omitempty"`
-	MaxSize         int    `json:"MaxSize,omitempty"`
-	Compress        string `json:"Compress,omitempty"`
-	Interval        int    `json:"Interval,omitempty"`
-	PartitionFormat string `json:"PartitionFormat,omitempty"`
+	Bucket             string              `json:"Bucket,omitempty"`
+	Prefix             string              `json:"Prefix,omitempty"`
+	MaxSize            int                 `json:"MaxSize,omitempty"`
+	Compress           string              `json:"Compress,omitempty"`
+	Interval           int                 `json:"Interval,omitempty"`
+	PartitionFormat    string              `json:"PartitionFormat,omitempty"`
+	EnablePartitionKV  *bool               `json:"EnablePartitionKV,omitempty"`
+	PartitionFromValue *PartitionFromValue `json:"PartitionFromValue,omitempty"`
 }
 
 type KafkaShipperInfo struct {
@@ -2970,6 +3080,9 @@ type KafkaShipperInfo struct {
 	KafkaTopic string `json:"KafkaTopic"`
 	StartTime  int    `json:"StartTime,omitempty"`
 	EndTime    int    `json:"EndTime,omitempty"`
+	// Ordered Kafka partition key fields for JSON delivery. ModifyShipper replaces
+	// KafkaShipperInfo as a whole, so retain these fields when editing a shipper.
+	HashFields *[]string `json:"HashFields,omitempty"`
 }
 
 type CreateShipperRequest struct {
@@ -2980,6 +3093,7 @@ type CreateShipperRequest struct {
 	ShipperStartTime int               `json:"ShipperStartTime,omitempty"`
 	ShipperEndTime   int               `json:"ShipperEndTime,omitempty"`
 	RoleTrn          string            `json:"RoleTrn,omitempty"`
+	ServiceTrn       *string           `json:"ServiceTrn,omitempty"`
 	TosShipperInfo   *TosShipperInfo   `json:"TosShipperInfo,omitempty"`
 	KafkaShipperInfo *KafkaShipperInfo `json:"KafkaShipperInfo,omitempty"`
 	ContentInfo      *ContentInfo      `json:"ContentInfo"`
@@ -3005,11 +3119,15 @@ type DeleteShipperResponse struct {
 
 type ModifyShipperRequest struct {
 	CommonRequest
-	ShipperId        string            `json:"ShipperId"`
-	ShipperName      string            `json:"ShipperName,omitempty"`
-	ShipperType      string            `json:"ShipperType"`
-	Status           *bool             `json:"Status,omitempty"`
-	RoleTrn          string            `json:"RoleTrn,omitempty"`
+	ShipperId   string  `json:"ShipperId"`
+	ShipperName string  `json:"ShipperName,omitempty"`
+	ShipperType string  `json:"ShipperType"`
+	Status      *bool   `json:"Status,omitempty"`
+	RoleTrn     string  `json:"RoleTrn,omitempty"`
+	ServiceTrn  *string `json:"ServiceTrn,omitempty"`
+	// Supplied timestamps are compared with the stored shipper timestamps.
+	ShipperStartTime *int64            `json:"ShipperStartTime,omitempty"`
+	ShipperEndTime   *int64            `json:"ShipperEndTime,omitempty"`
 	ContentInfo      *ContentInfo      `json:"ContentInfo,omitempty"`
 	TosShipperInfo   *TosShipperInfo   `json:"TosShipperInfo,omitempty"`
 	KafkaShipperInfo *KafkaShipperInfo `json:"KafkaShipperInfo,omitempty"`
@@ -3044,6 +3162,7 @@ type DescribeShipperResponse struct {
 	ShipperEndTime   int               `json:"ShipperEndTime,omitempty"`
 	Status           bool              `json:"Status,omitempty"`
 	RoleTrn          string            `json:"RoleTrn,omitempty"`
+	ServiceTrn       string            `json:"ServiceTrn,omitempty"`
 	ContentInfo      *ContentInfo      `json:"ContentInfo,omitempty"`
 	TosShipperInfo   *TosShipperInfo   `json:"TosShipperInfo,omitempty"`
 	KafkaShipperInfo *KafkaShipperInfo `json:"KafkaShipperInfo,omitempty"`
@@ -3785,6 +3904,8 @@ type DescribeTraceInstancesResponse struct {
 }
 
 type TraceInstance struct {
+	BackendConfig            *BackendConfig      `json:"BackendConfig,omitempty"`
+	CsAccountChannel         string              `json:"CsAccountChannel,omitempty"`
 	CreateTime               string              `json:"CreateTime"`
 	DependencyTopicID        string              `json:"DependencyTopicId"`
 	DependencyTopicTopicName string              `json:"DependencyTopicTopicName"`
@@ -3894,6 +4015,7 @@ type DescribeScheduleSqlTaskResp struct {
 	TaskId            string       `json:"TaskId"`
 	TaskName          string       `json:"TaskName"`
 	DestRegion        string       `json:"DestRegion"`
+	DestProjectID     string       `json:"DestProjectID"`
 	Description       string       `json:"Description"`
 	DestTopicID       string       `json:"DestTopicID"`
 	RequestCycle      RequestCycle `json:"RequestCycle"`

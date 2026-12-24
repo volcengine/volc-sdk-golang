@@ -45,6 +45,7 @@ type BindAXBRequest struct {
 	OrderId         string
 	IndustrialId    string
 	VerifyFlag      int32
+	VoiceCode       string `json:",omitempty"`
 }
 
 type SelectNumberAndBindAXBRequest struct {
@@ -65,6 +66,7 @@ type SelectNumberAndBindAXBRequest struct {
 	OrderId           string
 	IndustrialId      string
 	VerifyFlag        int32
+	VoiceCode         string `json:",omitempty"`
 }
 
 type SecretBindResponse struct {
@@ -251,6 +253,7 @@ type SelectNumberAndBindAXNRequest struct {
 	UserData          string
 	RandomFlag        int32
 	OutId             string
+	IdempotentId      string `json:",omitempty"`
 }
 
 type UpdateAXNRequest struct {
@@ -264,6 +267,7 @@ type UpdateAXNRequest struct {
 	UserData       string
 	AutoCreateFlag int32
 	OutId          string
+	IdempotentId   string `json:",omitempty"`
 }
 
 type BindAXNERequest struct {
@@ -406,6 +410,8 @@ type Click2CallRequest struct {
 	CityCodeByPhoneNo           string
 	IvrId                       int64
 	TtsContentMap               string
+	CallerDegradeToCapital      *int32 `json:",omitempty" volcform:"optional"`
+	CalleeDegradeToCapital      *int32 `json:",omitempty" volcform:"optional"`
 }
 
 type Click2CallResponse struct {
@@ -432,6 +438,7 @@ type Click2CallLiteRequest struct {
 	NumberPoolNo    string
 	AudioRecordFlag int32
 	UserData        string
+	IdempotentId    string `json:",omitempty"`
 }
 
 type Click2CallLiteResponse struct {
@@ -623,6 +630,7 @@ type NumberListRequest struct {
 	NumberTypeCode     string
 	Limit              string
 	Offset             string
+	NumberList         string `json:",omitempty"`
 }
 
 type NumberData struct {
@@ -659,6 +667,10 @@ type NumberListResponse struct {
 type EnableOrDisableNumberRequest struct {
 	NumberList string
 	EnableCode string
+	Id         *int32 `json:",omitempty" volcform:"optional"`
+	IdList     string `json:",omitempty"`
+	Number     string `json:",omitempty"`
+	Remark     string `json:",omitempty"`
 }
 
 type EnableOrDisableNumberResponse struct {
@@ -865,6 +877,12 @@ type QualificationMainInfoVO struct {
 	ApprovalStatus                            int32
 	CreateTime                                string
 	UpdateTime                                string
+	ApprovalDoneReason                        string `json:",omitempty"`
+	CertificateThreeInOneStr                  string `json:",omitempty"`
+	CodeOfOrganizationCertificate             string `json:",omitempty"`
+	CreateApprovalStatus                      int32  `json:",omitempty"`
+	LegalRepresentativeBackIdPhotoURL         string `json:",omitempty"`
+	QualificationRelatedToThirdParty          int32  `json:",omitempty"`
 }
 
 type QualificationAdminInfoVO struct {
@@ -943,6 +961,7 @@ type BindYbForAxybRequest struct {
 	CityCodeByPhoneNo string
 	DegradeCityList   string
 	UserData          string
+	RandomFlag        *int32 `json:",omitempty" volcform:"optional"`
 }
 
 type UpdateAxybRequest struct {
@@ -997,6 +1016,25 @@ type CreateTaskRequest struct {
 	SelectNumberRule  int32
 	Type              int32
 	FinishWhenListEnd bool `json:",omitempty"`
+
+	CallRecordPostUrl string `json:",omitempty"`
+
+	startSet             bool `volcform:"-"`
+	finishWhenListEndSet bool `volcform:"-"`
+}
+
+// SetStart 显式指定任务是否启动，直接赋值 false 会沿用旧行为并省略该字段。
+func (r *CreateTaskRequest) SetStart(value bool) *CreateTaskRequest {
+	r.Start = value
+	r.startSet = true
+	return r
+}
+
+// SetFinishWhenListEnd 显式指定名单拨完后是否结束任务，包括 false。
+func (r *CreateTaskRequest) SetFinishWhenListEnd(value bool) *CreateTaskRequest {
+	r.FinishWhenListEnd = value
+	r.finishWhenListEndSet = true
+	return r
 }
 
 type FailItem struct {
@@ -1017,6 +1055,8 @@ type TaskAppendResponse struct {
 
 type CommonResponse struct {
 	ResponseMetadata *base.ResponseMetadata
+	// Only OpenDeleteResource has a resource result. Other actions can return a string.
+	Result *BasicResourceResult `json:"-" volcform:"-"`
 }
 
 type BatchAppendRequest struct {
@@ -1068,6 +1108,8 @@ type SingleParam struct {
 	Type              int32
 	SelectNumberRule  int32             `json:",omitempty"`
 	ForbidTimeList    []*ForbidTimeItem `json:",omitempty"`
+
+	MaxQueueWaitMinutes *int64 `json:",omitempty" volcform:"optional"`
 }
 
 type SingleAppendRequest struct {
@@ -1101,6 +1143,7 @@ type SingleInfo struct {
 	State        string
 	ReleaseTime  *JsonTime
 	Duration     int32
+	CallUuid     string `json:",omitempty"`
 }
 
 type SingleInfoResponse struct {
@@ -1137,6 +1180,8 @@ type Resource struct {
 	CreateTime  string
 	Type        int32
 	Remark      string
+	ID          int64  `json:",omitempty"`
+	AuditTime   *int64 `json:",omitempty"`
 }
 
 type GetResourceResult struct {
@@ -1152,6 +1197,15 @@ type QueryOpenGetResourceRequest struct {
 	State   int32  `json:",omitempty"`
 	Limit   int32  `json:",omitempty"`
 	Offset  int32  `json:",omitempty"`
+
+	stateSet bool `volcform:"-"`
+}
+
+// SetState 显式指定审核状态，传 0 只查审核中的资源。
+func (r *QueryOpenGetResourceRequest) SetState(value int32) *QueryOpenGetResourceRequest {
+	r.State = value
+	r.stateSet = true
+	return r
 }
 
 type QueryOpenGetResourceResponse struct {
@@ -1206,4 +1260,165 @@ type NumberStatus struct {
 	HighRisk       int32
 	TreatmentId    int32
 	TreatmentName  string
+}
+
+type Click2CallScript struct {
+	ScriptContent string `json:"scriptContent,omitempty"`
+	ScriptScene   string `json:"scriptScene,omitempty"`
+}
+
+type Click2CallCompanyAuthRequest struct {
+	CompanyName                                string             `json:"companyName,omitempty"`
+	CompanyCreditCode                          string             `json:"companyCreditCode,omitempty"`
+	BusinessLicensePicUrl                      string             `json:"businessLicensePicUrl,omitempty"`
+	BusinessLicensePicFilename                 string             `json:"businessLicensePicFilename,omitempty"`
+	ProprietorIdcardPicUrl                     string             `json:"proprietorIdcardPicUrl,omitempty"`
+	ProprietorIdcardPicFilename                string             `json:"proprietorIdcardPicFilename,omitempty"`
+	OperatorIdcardPicUrl                       string             `json:"operatorIdcardPicUrl,omitempty"`
+	OperatorIdcardPicFilename                  string             `json:"operatorIdcardPicFilename,omitempty"`
+	OperatorIdcardInhandPicUrl                 string             `json:"operatorIdcardInhandPicUrl,omitempty"`
+	OperatorIdcardInhandPicFilename            string             `json:"operatorIdcardInhandPicFilename,omitempty"`
+	NetworkaccessCommitmentletterPicUrl        string             `json:"networkaccessCommitmentletterPicUrl,omitempty"`
+	NetworkaccessCommitmentletterPicFilename   string             `json:"networkaccessCommitmentletterPicFilename,omitempty"`
+	NumberapplicationOfficialletterPicUrl      string             `json:"numberapplicationOfficialletterPicUrl,omitempty"`
+	NumberapplicationOfficialletterPicFilename string             `json:"numberapplicationOfficialletterPicFilename,omitempty"`
+	CalleeSource                               string             `json:"calleeSource,omitempty"`
+	BusinessCarrier                            string             `json:"businessCarrier,omitempty"`
+	ScriptList                                 []Click2CallScript `json:"scriptList,omitempty"`
+}
+
+type Click2CallNumberAuthRequest struct {
+	CompanyName                              string `json:"companyName,omitempty"`
+	CompanyCreditCode                        string `json:"companyCreditCode,omitempty"`
+	Action                                   string `json:"action,omitempty"`
+	ANumbers                                 string `json:"aNumbers,omitempty"`
+	BusinessUsageCommitmentletterPicUrl      string `json:"businessUsageCommitmentletterPicUrl,omitempty"`
+	BusinessUsageCommitmentletterPicFilename string `json:"businessUsageCommitmentletterPicFilename,omitempty"`
+	Script                                   string `json:"script,omitempty"`
+	ScriptScene                              string `json:"scriptScene,omitempty"`
+}
+
+type Click2CallAuthResponse struct {
+	ResponseMetadata base.ResponseMetadata
+	Result           Click2CallAuthResult
+}
+
+type Click2CallAuthResult struct {
+	Code      string
+	Message   string
+	RequestId string
+}
+
+type QueryRiskDenyInfoRequest struct {
+	Mobile           string
+	AccountRequestId string
+	EncryptType      *int32 `json:",omitempty"`
+}
+
+type QueryRiskDenyInfoResponse struct {
+	ResponseMetadata base.ResponseMetadata
+	Result           QueryRiskDenyInfoResult
+}
+
+type QueryRiskDenyInfoResult struct {
+	AccountRequestId string
+	Level            int32
+	Mobile           string
+	Score            int32
+}
+
+type QueryTaskListRequest struct {
+	Keyword      string  `json:",omitempty"`
+	State        []int32 `json:",omitempty"`
+	ResourceType *int32  `json:",omitempty"`
+	Resource     string  `json:",omitempty"`
+	Phone        string  `json:",omitempty"`
+	Limit        int32
+	Offset       int32
+}
+
+type QueryTaskListResponse struct {
+	ResponseMetadata base.ResponseMetadata
+	Result           QueryTaskListResult
+}
+
+type QueryTaskListResult struct {
+	Records []TaskListItem
+	Total   int64
+	Limit   int32
+	Offset  int32
+}
+
+type TaskListItem struct {
+	TaskOpenId   string
+	Name         string
+	Resource     string
+	ResourceType int32
+	ResourceName string
+	State        int32
+	StartTime    *JsonTime
+	EndTime      *JsonTime
+	ListNum      int32
+	CalledNum    int32
+	ThroughNum   int32
+	ThroughRate  float64
+	FinishRate   float64
+}
+
+type NumberListScrollRequest struct {
+	Limit              string
+	QueryAccountId     string
+	Number             string
+	NumberList         []string
+	NumberStatusCode   string
+	NumberTypeCode     string
+	NumberPoolNo       string
+	NumberPoolTypeCode string
+	NextToken          string
+}
+
+type NumberListScrollResponse struct {
+	ResponseMetadata base.ResponseMetadata
+	Result           NumberListScrollResult
+}
+
+type NumberListScrollResult struct {
+	Limit             int32
+	Total             int64
+	Records           []NumberData
+	NextToken         string
+	NextTokenExpireAt int64
+	HasMore           bool
+}
+
+type SelectNumberRequest struct {
+	NumberPoolNo        string
+	CityCode            string
+	NumberType          string
+	DegradeCityList     []string
+	NumberCount         string
+	BindNumberList      []string
+	SelectType          string
+	CandidateNumberList []string
+}
+
+type SelectNumberResponse struct {
+	ResponseMetadata base.ResponseMetadata
+	Result           []string
+}
+
+type UploadVoiceFileRequest struct {
+	FileName string
+	File     []byte
+}
+
+type UploadQualificationFileRequest struct {
+	FileName string
+	File     []byte
+	FileType string
+}
+
+type UploadQualificationFileResponse struct {
+	ResponseMetadata base.ResponseMetadata
+	Result           string
 }

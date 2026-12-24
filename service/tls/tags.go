@@ -92,7 +92,11 @@ func (c *LsClient) ListTagsForResources(request *ListTagsForResourcesRequest) (*
 		"Content-Type": "application/json",
 	}
 
-	bytesBody, err := json.Marshal(request)
+	body := *request
+	if body.MaxResults == 0 {
+		body.MaxResults = 20
+	}
+	bytesBody, err := json.Marshal(&body)
 	if err != nil {
 		return nil, err
 	}

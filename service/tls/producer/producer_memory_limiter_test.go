@@ -7,8 +7,10 @@ import (
 	"testing"
 	"time"
 
+	lz4v4 "github.com/pierrec/lz4/v4"
 	tls "github.com/volcengine/volc-sdk-golang/service/tls"
 	"github.com/volcengine/volc-sdk-golang/service/tls/common"
+	"github.com/volcengine/volc-sdk-golang/internal/pbscratch"
 	"github.com/volcengine/volc-sdk-golang/service/tls/pb"
 )
 
@@ -879,4 +881,205 @@ type retryable429Client struct {
 
 func (c *retryable429Client) PutLogs(req *tls.PutLogsRequest) (*tls.CommonResponse, error) {
 	return nil, &tls.Error{HTTPCode: 429}
+}
+
+func TestEstimatePutLogsBufferBytesUsesSharedRealScratchCap(t *testing.T) {
+	cases := []int64{
+		0, -1, 1, 63, 64, 65, 80, 81, 127, 128,
+		4096, 65536, 65537, 81920, 81921,
+		1 << 20, 1<<20 + 1, 1 << 21, 1 << 24,
+	}
+	for _, raw := range cases {
+		got := estimatePutLogsBufferBytes(raw)
+		if raw <= 0 {
+			if got != 0 {
+				t.Fatalf("raw=%d: expected zero estimate, got %d", raw, got)
+			}
+			continue
+		}
+		scratchCap := int64(pbscratch.Capacity(int(raw)))
+		bound := int64(lz4v4.CompressBlockBound(int(raw)))
+		if want := scratchCap + bound; got != want {
+			t.Fatalf("raw=%d: estimate=%d want scratchCap=%d+bound=%d=%d", raw, got, scratchCap, bound, want)
+		}
+	}
+}
+
+func TestEstimatePutLogsBufferBytesOverflowSafe(t *testing.T) {
+	for _, raw := range []int64{1 << 62, int64Max - 1, int64Max} {
+		if got := estimatePutLogsBufferBytes(raw); got != int64Max {
+			t.Fatalf("raw=%d: expected saturated estimate %d, got %d", raw, int64Max, got)
+		}
+	}
+}
+
+func TestPutLogs65537ScratchFits256KiBBudget(t *testing.T) {
+	const total int64 = 256 << 10
+	const raw int64 = 65537
+
+	cfg := GetDefaultProducerConfig()
+	cfg.MaxProducerMemoryBytes = total
+	cfg.TotalSizeLnBytes = 128 << 10
+	cfg.MaxBatchSize = raw
+	cfg.MaxSenderCount = 1
+
+	payloadLimit := derivePayloadMemoryLimit(cfg)
+	scratch := estimatePutLogsBufferBytes(raw)
+	if payloadLimit <= 0 {
+		t.Fatalf("payload limit must stay positive, got %d", payloadLimit)
+	}
+	if raw > payloadLimit {
+		t.Fatalf("raw PB %d exceeds payload limit %d", raw, payloadLimit)
+	}
+	if raw+scratch > total {
+		t.Fatalf("payload+scratch=%d exceeds total %d (scratch=%d)", raw+scratch, total, scratch)
+	}
+	if roundedCap := pbscratch.Capacity(int(raw)); roundedCap > 81920 {
+		t.Fatalf("fine tiers must not round 65537 above 81920, got %d", roundedCap)
+	}
+
+	limiter := newMemoryLimiter(total, payloadLimit)
+	if err := limiter.acquirePayload(raw, 0); err != nil {
+		t.Fatalf("reserve payload: %v", err)
+	}
+	if err := limiter.acquireTemporary(scratch, 0); err != nil {
+		t.Fatalf("reserve scratch %d alongside payload %d: %v", scratch, raw, err)
+	}
+	if used := limiter.Used(); used != raw+scratch {
+		t.Fatalf("billed used=%d want %d", used, raw+scratch)
+	}
+	limiter.releaseTemporary(scratch)
+	limiter.releasePayload(raw)
+	if used := limiter.Used(); used != 0 {
+		t.Fatalf("expected full release, used=%d", used)
+	}
+}
+
+func TestEstimatePutLogsScratchBillingAndReleaseMetrics(t *testing.T) {
+	limiter := newMemoryLimiter(256<<10, 256<<10)
+	limiter.setMetricsEnabled(true)
+	const raw int64 = 65537
+	estimated := estimatePutLogsBufferBytes(raw)
+
+	if err := limiter.acquirePayload(raw, 0); err != nil {
+		t.Fatalf("acquire payload: %v", err)
+	}
+	if err := limiter.acquireTemporary(estimated, 0); err != nil {
+		t.Fatalf("acquire temporary: %v", err)
+	}
+	if got := limiter.TemporaryUsed(); got != estimated {
+		t.Fatalf("temporary billed=%d want %d", got, estimated)
+	}
+	if got := limiter.PayloadUsed(); got != raw {
+		t.Fatalf("payload billed=%d want %d", got, raw)
+	}
+
+	limiter.releaseTemporary(estimated)
+	limiter.releasePayload(raw)
+	if limiter.Used() != 0 || limiter.TemporaryUsed() != 0 || limiter.PayloadUsed() != 0 {
+		t.Fatalf("metrics not released: used=%d temp=%d payload=%d",
+			limiter.Used(), limiter.TemporaryUsed(), limiter.PayloadUsed())
+	}
+}
+
+// scratchBudgetClient runs the real GetPutLogsBody marshaling path so the
+// test observes the same scratch and LZ4 buffers as production sends.
+type scratchBudgetClient struct {
+	*mockProducerClient
+	p       *producer
+	raw     int
+	sent    int32
+	maxUsed int64
+}
+
+func (c *scratchBudgetClient) PutLogs(req *tls.PutLogsRequest) (*tls.CommonResponse, error) {
+	_, raw, err := tls.GetPutLogsBody(req.CompressType, req.LogBody)
+	if err != nil {
+		return nil, err
+	}
+	c.raw = raw
+	c.maxUsed = atomic.LoadInt64(&c.p.memoryLimiter.used)
+	atomic.AddInt32(&c.sent, 1)
+	return &tls.CommonResponse{}, nil
+}
+
+func makeExactSizeLog(target int) *pb.Log {
+	item := &pb.LogContent{Key: "k", Value: strings.Repeat("q", target)}
+	entry := &pb.Log{Time: 1700000000123, Contents: []*pb.LogContent{item}}
+	group := newLogGroup(BatchKey{Topic: "test", Source: "x", FileName: "f"}, nil)
+	group.Logs = []*pb.Log{entry}
+	list := &pb.LogGroupList{LogGroups: []*pb.LogGroup{group}}
+	// Shrink the value by exactly the overhead so the encoded list is target.
+	item.Value = item.Value[:target-(list.Size()-target)]
+	return entry
+}
+
+func TestProducerSendsExact65537With256KiBBudget(t *testing.T) {
+	cfg := GetDefaultProducerConfig()
+	cfg.TotalSizeLnBytes = 128 << 10
+	cfg.MaxProducerMemoryBytes = 256 << 10
+	cfg.MaxBlockSec = 0
+	cfg.MaxBatchCount = 1
+	cfg.MaxBatchSize = 65537
+	cfg.MaxSenderCount = 1
+	cfg.BatchQueueSize = 128
+	cfg.Retries = 0
+
+	client := &scratchBudgetClient{mockProducerClient: &mockProducerClient{}}
+	p := newTestProducerWithClient(cfg, client)
+	client.p = p
+	p.Start()
+
+	err := p.SendLog("", "test", "x", "f", makeExactSizeLog(65537), nil)
+	p.Close()
+	if err != nil {
+		t.Fatalf("SendLog: %v", err)
+	}
+	if atomic.LoadInt32(&client.sent) != 1 || client.raw != 65537 {
+		t.Fatalf("expected one raw-65537 send, sent=%d raw=%d", client.sent, client.raw)
+	}
+	if got := p.memoryLimiter.Used(); got != 0 {
+		t.Fatalf("memory not released after send: used=%d", got)
+	}
+	if client.maxUsed > cfg.MaxProducerMemoryBytes {
+		t.Fatalf("budget exceeded during PutLogs: used=%d limit=%d", client.maxUsed, cfg.MaxProducerMemoryBytes)
+	}
+	// During PutLogs the limiter holds the exact raw payload plus the full
+	// estimated scratch/LZ4 transient reservation.
+	wantUsed := int64(client.raw) + estimatePutLogsBufferBytes(int64(client.raw))
+	if client.maxUsed != wantUsed {
+		t.Fatalf("billed during PutLogs=%d want raw+estimate=%d", client.maxUsed, wantUsed)
+	}
+}
+
+func TestProducerSmallBudgetDoesNotStarveFineScratch(t *testing.T) {
+	cfg := GetDefaultProducerConfig()
+	cfg.TotalSizeLnBytes = 4096
+	cfg.MaxProducerMemoryBytes = 4096
+	cfg.MaxBlockSec = 0
+	cfg.MaxBatchCount = 1
+	cfg.MaxBatchSize = 512
+	cfg.MaxSenderCount = 1
+	cfg.BatchQueueSize = 128
+	cfg.Retries = 0
+
+	client := &scratchBudgetClient{mockProducerClient: &mockProducerClient{}}
+	p := newTestProducerWithClient(cfg, client)
+	client.p = p
+	p.Start()
+
+	err := p.SendLog("", "topic", "source", "file", makeMemoryBudgetLog(100), nil)
+	p.Close()
+	if err != nil {
+		t.Fatalf("SendLog: %v", err)
+	}
+	if atomic.LoadInt32(&client.sent) != 1 {
+		t.Fatalf("small-budget log was not sent: sent=%d", client.sent)
+	}
+	if got := p.memoryLimiter.Used(); got != 0 {
+		t.Fatalf("memory not released after send: used=%d", got)
+	}
+	if client.maxUsed > cfg.MaxProducerMemoryBytes {
+		t.Fatalf("small budget exceeded: used=%d limit=%d", client.maxUsed, cfg.MaxProducerMemoryBytes)
+	}
 }

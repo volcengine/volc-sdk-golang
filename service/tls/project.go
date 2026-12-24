@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/ioutil"
 	"net/http"
+	"net/url"
 	"strconv"
 )
 
@@ -208,7 +209,18 @@ func (c *LsClient) DescribeProjects(request *DescribeProjectsRequest) (r *Descri
 	body := map[string]string{}
 	bytesBody, err := json.Marshal(body)
 
-	rawResponse, err := c.Request(http.MethodGet, PathDescribeProjects, params, c.assembleHeader(request.CommonRequest, reqHeaders), bytesBody)
+	query := make(url.Values, len(params)+1)
+	for key, value := range params {
+		query.Set(key, value)
+	}
+	for _, topicType := range request.TopicTypes {
+		query.Add("TopicTypes", strconv.Itoa(topicType))
+	}
+	uri := PathDescribeProjects
+	if len(query) != 0 {
+		uri += "?" + query.Encode()
+	}
+	rawResponse, err := c.Request(http.MethodGet, uri, nil, c.assembleHeader(request.CommonRequest, reqHeaders), bytesBody)
 	if err != nil {
 		return nil, err
 	}

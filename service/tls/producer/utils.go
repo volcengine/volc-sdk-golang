@@ -1,6 +1,7 @@
 package producer
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -46,6 +47,21 @@ func EnsureLogTime(log *pb.Log, enableNanosecond bool) {
 	if enableNanosecond && log.OptionalTimeNs == nil {
 		log.OptionalTimeNs = &pb.Log_TimeNs{TimeNs: uint32(now % int64(1e6))}
 	}
+}
+
+func validateProducerLog(entry *pb.Log) error {
+	if entry == nil {
+		return errors.New("log is nil")
+	}
+	if ns, ok := entry.OptionalTimeNs.(*pb.Log_TimeNs); ok && ns == nil {
+		return errors.New("log TimeNs is nil")
+	}
+	for _, content := range entry.Contents {
+		if content == nil {
+			return errors.New("log contains a nil content")
+		}
+	}
+	return nil
 }
 
 func WithRecover(fn func()) {

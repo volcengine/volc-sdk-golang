@@ -1,6 +1,7 @@
 package tls
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -31,7 +32,7 @@ func (c *LsClient) WebTracks(request *WebTracksRequest) (r *WebTracksResponse, e
 	}
 	reqHeaders[rawBodySizeHeader] = strconv.Itoa(rawBodyLength)
 
-	rawResponse, err := c.Request(http.MethodPost, PathWebTracks, params, c.assembleHeader(request.CommonRequest, reqHeaders), bytesBody)
+	rawResponse, err := c.requestWithContext(context.Background(), http.MethodPost, PathWebTracks, params, c.assembleHeader(request.CommonRequest, reqHeaders), bytesBody, 3)
 	if err != nil {
 		return nil, err
 	}

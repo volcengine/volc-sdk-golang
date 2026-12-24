@@ -72,7 +72,7 @@ func (c *LsClient) ManualShardSplit(ctx context.Context, request *ManualShardSpl
 		return nil, err
 	}
 
-	resp, err := c.Request(http.MethodPost, PathManualSplitShard, nil, headers, body)
+	resp, err := c.requestWithContext(ctx, http.MethodPost, PathManualSplitShard, nil, headers, body, 3)
 	if err != nil {
 		return nil, err
 	}

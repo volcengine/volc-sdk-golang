@@ -53,12 +53,11 @@ func TestCreateLogBackFlowTaskRejectsRetiredScheduleSQL(t *testing.T) {
 	if err := req.CheckValidation(); err == nil {
 		t.Fatal("expected retired ScheduleSqlTaskInfo to be rejected")
 	}
-	body, err := json.Marshal(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if containsJSONKey(body, "ScheduleSqlTaskInfo") {
-		t.Fatalf("retired ScheduleSqlTaskInfo must never reach strict server parser: %s", body)
+	client := alignClient(t, func(*http.Request) {
+		t.Fatal("retired ScheduleSqlTaskInfo must never reach the server")
+	}, `{}`)
+	if _, err := client.CreateLogBackFlowTask(req); err == nil {
+		t.Fatal("SDK accepted retired ScheduleSqlTaskInfo")
 	}
 }
 
@@ -87,6 +86,37 @@ func TestDescribeLogBackFlowTasksUsesCurrentQueryContract(t *testing.T) {
 	}
 	if _, exists := cap.queryValues["ScheduleSQLTaskId"]; exists {
 		t.Fatalf("retired ScheduleSQLTaskId was sent: %v", cap.queryValues)
+	}
+}
+
+func TestDescribeLogBackFlowTasksIAMProjectQuery(t *testing.T) {
+	empty, named := "", "audit+team"
+	for _, tc := range []struct {
+		name    string
+		project *string
+	}{
+		{name: "omitted"},
+		{name: "explicit empty", project: &empty},
+		{name: "named", project: &named},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := DescribeLogBackFlowTasksRequest{IamProjectName: tc.project, TopicIDList: []string{"topic-a", "topic-b"}}
+			client := alignClient(t, func(r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != PathDescribeLogBackFlowTasks {
+					t.Fatalf("unexpected wire target: %s %s", r.Method, r.URL)
+				}
+				query := r.URL.Query()
+				if got, present := query["IamProjectName"]; present != (tc.project != nil) || tc.project != nil && (len(got) != 1 || got[0] != *tc.project) {
+					t.Errorf("IamProjectName = %q, present = %v", got, present)
+				}
+				if got := query["TopicIDList"]; len(got) != 2 || got[0] != "topic-a" || got[1] != "topic-b" {
+					t.Errorf("TopicIDList = %q", got)
+				}
+			}, `{"TaskInfos":[],"Total":0}`)
+			if _, err := client.DescribeLogBackFlowTasks(&request); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
