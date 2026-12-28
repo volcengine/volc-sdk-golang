@@ -2,12 +2,67 @@ package tls
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
+
+func TestDescribeIndexOptionalFieldLists(t *testing.T) {
+	empty := &[]KeyValueInfo{}
+	tests := []struct {
+		name                  string
+		body                  string
+		wantKeyValue          *[]KeyValueInfo
+		wantUserInnerKeyValue *[]KeyValueInfo
+	}{
+		{
+			name:                  "null KeyValue",
+			body:                  `{"KeyValue":null,"UserInnerKeyValue":[{"Key":"inner","Value":{"Delimiter":"\t"}}]}`,
+			wantUserInnerKeyValue: &[]KeyValueInfo{{Key: "inner", Value: Value{Delimiter: `\t`}}},
+		},
+		{
+			name:         "null UserInnerKeyValue",
+			body:         `{"KeyValue":[{"Key":"custom","Value":{"Delimiter":"\n"}}],"UserInnerKeyValue":null}`,
+			wantKeyValue: &[]KeyValueInfo{{Key: "custom", Value: Value{Delimiter: `\n`}}},
+		},
+		{
+			name:                  "missing KeyValue",
+			body:                  `{"UserInnerKeyValue":[]}`,
+			wantUserInnerKeyValue: empty,
+		},
+		{
+			name:         "missing UserInnerKeyValue",
+			body:         `{"KeyValue":[]}`,
+			wantKeyValue: empty,
+		},
+		{
+			name:                  "empty arrays",
+			body:                  `{"KeyValue":[],"UserInnerKeyValue":[]}`,
+			wantKeyValue:          empty,
+			wantUserInnerKeyValue: empty,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer server.Close()
+
+			client := NewClient(server.URL, "test-ak", "test-sk", "", "cn-beijing")
+			response, err := client.DescribeIndex(&DescribeIndexRequest{TopicID: "test-topic"})
+			require.NoError(t, err)
+			require.NotNil(t, response)
+			require.Equal(t, tt.wantKeyValue, response.KeyValue)
+			require.Equal(t, tt.wantUserInnerKeyValue, response.UserInnerKeyValue)
+		})
+	}
+}
 
 type SDKIndexTestSuite struct {
 	suite.Suite

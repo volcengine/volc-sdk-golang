@@ -122,13 +122,13 @@ func (c *LsClient) DescribeIndex(request *DescribeIndexRequest) (r *DescribeInde
 	if response.FullText != nil && len(response.FullText.Delimiter) > 0 {
 		response.FullText.Delimiter = ReplaceWhiteSpaceCharacter(response.FullText.Delimiter)
 	}
-	if len(*response.KeyValue) > 0 {
+	if response.KeyValue != nil {
 		for k, v := range *response.KeyValue {
 			v.Value.Delimiter = ReplaceWhiteSpaceCharacter(v.Value.Delimiter)
 			(*response.KeyValue)[k] = v
 		}
 	}
-	if len(*response.UserInnerKeyValue) > 0 {
+	if response.UserInnerKeyValue != nil {
 		for k, v := range *response.UserInnerKeyValue {
 			v.Value.Delimiter = ReplaceWhiteSpaceCharacter(v.Value.Delimiter)
 			(*response.UserInnerKeyValue)[k] = v
